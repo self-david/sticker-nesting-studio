@@ -148,12 +148,7 @@ export function AiPanel({
       <div className="ai-panel" role="dialog" aria-modal="true" aria-label={t("ai.title")}>
         <header className="ai-head">
           <div>
-            <h2>
-              <span className="ai-spark" aria-hidden="true">
-                ✦
-              </span>
-              {t("ai.title")}
-            </h2>
+            <h2>{t("ai.title")}</h2>
             <p className="muted small">{t("ai.subtitle")}</p>
           </div>
           <button className="icon-btn" onClick={onClose} title={t("ai.close")} disabled={running}>

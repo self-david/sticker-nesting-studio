@@ -204,7 +204,23 @@ export function DetailPanel({
             onClick={() => setLock((v) => !v)}
             title={t("detail.lockAspect")}
           >
-            {lock ? "🔒" : "🔓"} {t("detail.lockAspect")}
+            <svg
+              viewBox="0 0 16 16"
+              width="12"
+              height="12"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              aria-hidden="true"
+            >
+              <rect x="3.25" y="7" width="9.5" height="6.5" rx="1.5" />
+              {lock ? (
+                <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" />
+              ) : (
+                <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0" />
+              )}
+            </svg>
+            {t("detail.lockAspect")}
           </button>
         </div>
         <div className="size-inputs">
@@ -319,7 +335,7 @@ export function DetailPanel({
       </div>
 
       <button className="ghost-btn wide-btn" onClick={() => onAi(sticker.id)} disabled={aiBusy}>
-        ✦ {aiBusy ? t("detail.aiBusy") : t("detail.ai")}
+        {aiBusy ? t("detail.aiBusy") : t("detail.ai")}
       </button>
 
       <button className="danger-btn" onClick={() => onDelete(sticker.id)}>

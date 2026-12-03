@@ -136,31 +136,39 @@ export function SeriesProposals({ series, busy, onMerge }: Props) {
       {proposals.length > 0 && (
         <>
           <ul className="merge-suggest-list series-proposals">
-            {proposals.map((group) => (
-              <li key={group.canonico} className="merge-suggest-row">
-                <label className="series-proposal">
-                  <input
-                    type="checkbox"
-                    checked={picked.includes(group.canonico)}
-                    disabled={applying || busy}
-                    onChange={() => toggle(group.canonico)}
-                  />
-                  <span className="series-proposal-names">
-                    <strong>{group.canonico}</strong>
-                    <span className="tag-count">{counts.get(group.canonico) ?? 0}</span>
-                    <span
-                      className="muted small series-proposal-variants"
-                      title={group.variantes.join(" · ")}
-                    >
-                      {"← "}
-                      {group.variantes
-                        .map((name) => `${name} ·${counts.get(name) ?? 0}`)
-                        .join(" · ")}
+            {proposals.map((group) => {
+              // The names fold into one series: the stickers they carry, added up.
+              const names = [group.canonico, ...group.variantes];
+              const figures = names.map((name) => counts.get(name) ?? 0);
+              return (
+                <li
+                  key={group.canonico}
+                  className={`merge-suggest-row${picked.includes(group.canonico) ? " is-picked" : ""}`}
+                >
+                  <label className="series-proposal">
+                    <input
+                      type="checkbox"
+                      checked={picked.includes(group.canonico)}
+                      disabled={applying || busy}
+                      onChange={() => toggle(group.canonico)}
+                    />
+                    <span className="series-proposal-names">
+                      <strong>{group.canonico}</strong>
+                      <span
+                        className="muted small series-proposal-variants"
+                        title={names.map((name, i) => `${name} (${figures[i]})`).join(" · ")}
+                      >
+                        {"← "}
+                        {group.variantes.join(" · ")}
+                      </span>
                     </span>
+                  </label>
+                  <span className="merge-total">
+                    {figures.join(" + ")} = <b>{figures.reduce((sum, n) => sum + n, 0)}</b>
                   </span>
-                </label>
-              </li>
-            ))}
+                </li>
+              );
+            })}
           </ul>
 
           <div className="series-proposal-actions">
@@ -174,7 +182,7 @@ export function SeriesProposals({ series, busy, onMerge }: Props) {
               {allPicked ? t("series.proposeClear") : t("series.proposeMarkAll")}
             </button>
             <button
-              className="primary-btn"
+              className="ghost-btn"
               disabled={!chosen.length || applying || busy}
               onClick={() => void apply()}
             >
