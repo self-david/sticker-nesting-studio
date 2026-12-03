@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { AiKeyCheck, AiKeyInfo, AiStatus } from "../types";
 import {
   aiAddKey,
@@ -11,6 +11,13 @@ import {
   isTauri,
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import {
+  checkForUpdate,
+  forgetUpdateCheck,
+  getVersion,
+  installUpdate,
+  type Update,
+} from "../lib/updater";
 
 interface KeyRowProps {
   info: AiKeyInfo;
@@ -153,6 +160,90 @@ function ModelField({ label, value, disabled, onSave }: ModelFieldProps) {
         }}
       />
     </label>
+  );
+}
+
+/** Settings card: asks GitHub for a newer release and installs it in place. */
+function UpdateCard() {
+  const { t } = useI18n();
+  const [version, setVersion] = useState("");
+  const [update, setUpdate] = useState<Update | null>(null);
+  const [state, setState] = useState<"idle" | "checking" | "current" | "available" | "installing">(
+    "idle",
+  );
+  const [percent, setPercent] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+
+  const look = useCallback(async (force: boolean) => {
+    setState("checking");
+    setError(null);
+    try {
+      if (force) forgetUpdateCheck();
+      const found = await checkForUpdate();
+      setUpdate(found);
+      setState(found ? "available" : "current");
+    } catch (err) {
+      setError(String(err));
+      setState("idle");
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isTauri) return;
+    let cancelled = false;
+    getVersion()
+      .then((next) => {
+        if (!cancelled) setVersion(next);
+      })
+      // The version is only a label: a failure leaves it empty.
+      .catch(() => {});
+    void look(false);
+    return () => {
+      cancelled = true;
+    };
+  }, [look]);
+
+  const install = async () => {
+    if (!update) return;
+    setState("installing");
+    setError(null);
+    setPercent(0);
+    try {
+      await installUpdate(update, setPercent);
+    } catch (err) {
+      setError(String(err));
+      setState("available");
+    }
+  };
+
+  return (
+    <section className="config-card">
+      <h2>{t("update.title")}</h2>
+      <span className="muted small">{t("update.note")}</span>
+      <div className="ai-key-add">
+        <span className="ai-key-hint">{t("update.current", { version: version || "—" })}</span>
+        <button
+          className="ghost-btn"
+          onClick={() => void look(true)}
+          disabled={state === "checking" || state === "installing"}
+        >
+          {state === "checking" ? t("update.checking") : t("update.check")}
+        </button>
+        {update && state !== "installing" && (
+          <button className="primary-btn" onClick={() => void install()}>
+            {t("update.install")}
+          </button>
+        )}
+      </div>
+      {state === "current" && <span className="muted small">{t("update.none")}</span>}
+      {state === "available" && update && (
+        <span className="ai-status">{t("update.available", { version: update.version })}</span>
+      )}
+      {state === "installing" && (
+        <span className="ai-status warn">{t("update.installing", { percent })}</span>
+      )}
+      {error && <span className="err">{t("update.error", { message: error })}</span>}
+    </section>
   );
 }
 
@@ -351,6 +442,8 @@ export function ConfigView() {
             </button>
           </div>
         </section>
+
+        <UpdateCard />
 
         {status !== null && (
           <section className="config-card">

@@ -1499,6 +1499,9 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
+        // Checks GitHub for a newer release and installs it on request.
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         // Remembers the window's size and place between launches.
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .setup(|app| {

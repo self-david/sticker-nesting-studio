@@ -54,6 +54,7 @@ import {
 } from "./lib/api";
 import { useI18n } from "./lib/i18n";
 import { fmtBytes } from "./lib/format";
+import { checkForUpdate } from "./lib/updater";
 import { filterStickers, parseQuery } from "./lib/search";
 import { groupStickers, visualOrder, type GroupBy } from "./lib/group";
 import {
@@ -154,6 +155,8 @@ export default function App() {
   const [aiPending, setAiPending] = useState<Sticker[]>([]);
   const [aiBusyId, setAiBusyId] = useState<string | null>(null);
   const anchorRef = useRef<string | null>(null);
+  // One notice per launch, however many times the language changes.
+  const updateAnnounced = useRef(false);
 
   // The library sits in memory: typing filters it without another SQLite trip.
   const parsed = useMemo(() => parseQuery(query), [query]);
@@ -217,6 +220,22 @@ export default function App() {
   useEffect(() => {
     void reload();
   }, [reload]);
+
+  // Asked once per launch: a newer release is announced, and installed from
+  // Settings, never behind the user's back.
+  useEffect(() => {
+    if (!isTauri || updateAnnounced.current) return;
+    updateAnnounced.current = true;
+    checkForUpdate()
+      .then((update) => {
+        if (update) {
+          setToast({ kind: "ok", text: t("update.toast", { version: update.version }) });
+        }
+      })
+      .catch(() => {
+        // Offline, or no release published yet: the check stays silent.
+      });
+  }, [t]);
 
   // Pending AI work is counted over the whole library, not the filtered view.
   const refreshPending = useCallback(async () => {
