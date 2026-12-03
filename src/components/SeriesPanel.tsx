@@ -2,8 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { FacetCount } from "../types";
 import { useI18n } from "../lib/i18n";
 import { fold } from "../lib/search";
-import { aiSeriesSuggestions } from "../lib/api";
-import { MergeSuggestions } from "./MergeSuggestions";
+import { SeriesProposals } from "./SeriesProposals";
 
 interface Props {
   series: FacetCount[];
@@ -113,24 +112,7 @@ export function SeriesPanel({ series, busy, onClose, onMerge }: Props) {
           </div>
         )}
 
-        <MergeSuggestions
-          disabled={busy}
-          scan={aiSeriesSuggestions}
-          apply={async (group) => {
-            await onMerge(group.variantes, group.canonico);
-            return null;
-          }}
-          keys={{
-            title: "series.aiTitle",
-            note: "series.aiNote",
-            scan: "series.aiScan",
-            scanning: "series.aiScanning",
-            none: "series.aiNone",
-            apply: "series.aiApply",
-            applying: "series.aiApplying",
-            failed: "series.aiFailed",
-          }}
-        />
+        <SeriesProposals series={series} busy={busy} onMerge={onMerge} />
 
         <div className="series-merge">
           <label className="series-target">

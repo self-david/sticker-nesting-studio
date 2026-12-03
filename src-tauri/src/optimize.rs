@@ -181,9 +181,18 @@ pub struct SweepReport {
     pub checked: usize,
     pub converted: usize,
     pub compressed: usize,
+    /// Files a previous pass already handled: they are not compressed again.
+    pub skipped: usize,
     pub bytes_before: u64,
     pub bytes_after: u64,
     pub failures: Vec<SweepFailure>,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 pub struct Sweep {
@@ -196,16 +205,40 @@ struct Done {
     after: u64,
     converted: bool,
     compressed: bool,
+    /// Nothing was read or written: already done, or a format kept as it came.
+    skipped: bool,
     update: Option<db::ArtworkUpdate>,
 }
 
-fn sweep_one(
-    row: &db::ArtworkRow,
-    files: &Path,
-    thumbs: &Path,
-) -> Result<Done, String> {
+fn untouched(size: u64) -> Done {
+    Done {
+        before: size,
+        after: size,
+        converted: false,
+        compressed: false,
+        skipped: true,
+        update: None,
+    }
+}
+
+/// Storage rules for one row. A file the pass already handled is not even read
+/// again: the row remembers when it was done and how big it was left.
+fn sweep_one(row: &db::ArtworkRow, files: &Path, thumbs: &Path) -> Result<Done, String> {
     let path = files.join(&row.file_name);
     let ext = row.ext.to_ascii_lowercase();
+    let disk = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+
+    // An old SVG is converted first and only then recorded, so it never takes
+    // the «already done» shortcut.
+    if ext != "svg" && row.optimized_at > 0 && row.optimized_bytes == disk as i64 {
+        return Ok(untouched(disk));
+    }
+    // JPEG and WebP are already compressed lossily: re-encoding them would lose
+    // quality, so they are left byte for byte as they are.
+    if ext != "png" && ext != "svg" {
+        return Ok(untouched(disk));
+    }
+
     let bytes = fs::read(&path).map_err(|e| format!("No se pudo leer la imagen: {e}"))?;
     let before = bytes.len() as u64;
 
@@ -228,6 +261,7 @@ fn sweep_one(
             after: png.len() as u64,
             converted: true,
             compressed: false,
+            skipped: false,
             update: Some(db::ArtworkUpdate {
                 id: row.id.clone(),
                 file_name,
@@ -238,52 +272,45 @@ fn sweep_one(
                 dpi: SVG_DPI,
                 has_alpha,
                 size_bytes: size_bytes as i64,
+                optimized_at: now_ms(),
+                optimized_bytes: size_bytes as i64,
             }),
         });
     }
 
-    if ext == "png" {
-        let smaller = compress_png(&bytes)?;
-        let compressed = smaller.len() < bytes.len();
-        if compressed {
-            write_replacing(&path, &smaller)?;
-        }
-        // The grid loads the preview far more often than the artwork, so the
-        // same pass tightens it as well.
-        let thumb = thumbs.join(format!("{}.png", row.id));
-        if thumb.is_file() {
-            let _ = optimize_file(&thumb);
-        }
-        let after = fs::metadata(&path)
-            .map(|m| m.len())
-            .unwrap_or(before);
-        return Ok(Done {
-            before,
-            after,
-            converted: false,
-            compressed,
-            update: Some(db::ArtworkUpdate {
-                id: row.id.clone(),
-                file_name: row.file_name.clone(),
-                ext: ext.clone(),
-                kind: row.kind.clone(),
-                width_px: row.width_px,
-                height_px: row.height_px,
-                dpi: row.dpi,
-                has_alpha: row.has_alpha,
-                size_bytes: after as i64,
-            }),
-        });
+    let smaller = compress_png(&bytes)?;
+    let compressed = smaller.len() < bytes.len();
+    if compressed {
+        write_replacing(&path, &smaller)?;
     }
-
-    // JPEG and WebP are already compressed lossily: re-encoding them would
-    // lose quality, so they are left byte for byte as they are.
+    // The grid loads the preview far more often than the artwork, so the same
+    // pass tightens it as well.
+    let thumb = thumbs.join(format!("{}.png", row.id));
+    if thumb.is_file() {
+        let _ = optimize_file(&thumb);
+    }
+    let after = fs::metadata(&path).map(|m| m.len()).unwrap_or(before);
     Ok(Done {
         before,
-        after: before,
+        after,
         converted: false,
-        compressed: false,
-        update: None,
+        compressed,
+        skipped: false,
+        // Seen and finished, even when the stream was already tight: the next
+        // pass must not spend its time on it again.
+        update: Some(db::ArtworkUpdate {
+            id: row.id.clone(),
+            file_name: row.file_name.clone(),
+            ext: ext.clone(),
+            kind: row.kind.clone(),
+            width_px: row.width_px,
+            height_px: row.height_px,
+            dpi: row.dpi,
+            has_alpha: row.has_alpha,
+            size_bytes: after as i64,
+            optimized_at: now_ms(),
+            optimized_bytes: after as i64,
+        }),
     })
 }
 
@@ -315,8 +342,14 @@ pub fn sweep(files: &Path, thumbs: &Path, rows: Vec<db::ArtworkRow>) -> Sweep {
                             });
                             continue;
                         }
-                        match sweep_one(row, files, thumbs) {
-                            Ok(done) => {
+                        // A decoder that panics on one damaged file must not
+                        // take the whole pass down with it: that file is
+                        // reported and the rest keeps going.
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            sweep_one(row, files, thumbs)
+                        }));
+                        match outcome {
+                            Ok(Ok(done)) => {
                                 report.bytes_before += done.before;
                                 report.bytes_after += done.after;
                                 if done.converted {
@@ -325,13 +358,20 @@ pub fn sweep(files: &Path, thumbs: &Path, rows: Vec<db::ArtworkRow>) -> Sweep {
                                 if done.compressed {
                                     report.compressed += 1;
                                 }
+                                if done.skipped {
+                                    report.skipped += 1;
+                                }
                                 if let Some(update) = done.update {
                                     updates.push(update);
                                 }
                             }
-                            Err(message) => report.failures.push(SweepFailure {
+                            Ok(Err(message)) => report.failures.push(SweepFailure {
                                 name: row.name.clone(),
                                 message,
+                            }),
+                            Err(_) => report.failures.push(SweepFailure {
+                                name: row.name.clone(),
+                                message: "La imagen hizo fallar al compresor".into(),
                             }),
                         }
                     }
@@ -351,6 +391,7 @@ pub fn sweep(files: &Path, thumbs: &Path, rows: Vec<db::ArtworkRow>) -> Sweep {
         report.checked += part_report.checked;
         report.converted += part_report.converted;
         report.compressed += part_report.compressed;
+        report.skipped += part_report.skipped;
         report.bytes_before += part_report.bytes_before;
         report.bytes_after += part_report.bytes_after;
         report.failures.extend(part_report.failures);
@@ -444,6 +485,8 @@ mod tests {
                 height_px: 0.0,
                 dpi: 96.0,
                 has_alpha: true,
+                optimized_at: 0,
+                optimized_bytes: 0,
             }],
         );
 
@@ -457,6 +500,56 @@ mod tests {
         assert!((update.dpi - 300.0).abs() < 1e-6);
         assert!(update.width_px > 0.0 && update.height_px > 0.0);
         assert!(Path::new(&format!("{}/s1.png", thumbs.display())).is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_second_sweep_leaves_a_processed_png_alone() {
+        let root = std::env::temp_dir().join(format!("sns-sweep-once-{}", uuid::Uuid::new_v4()));
+        let files = root.join("files");
+        let thumbs = root.join("thumbs");
+        fs::create_dir_all(&files).unwrap();
+        fs::create_dir_all(&thumbs).unwrap();
+        let path = files.join("s1.png");
+        let mut img = image::RgbaImage::new(48, 48);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgba([(x * 5) as u8, 40, (y * 5) as u8, 255]);
+        }
+        img.save(&path).unwrap();
+
+        let row = |optimized_at: i64, optimized_bytes: i64| db::ArtworkRow {
+            id: "s1".into(),
+            name: "Cuadro".into(),
+            file_name: "s1.png".into(),
+            ext: "png".into(),
+            kind: "raster".into(),
+            width_px: 48.0,
+            height_px: 48.0,
+            dpi: 300.0,
+            has_alpha: true,
+            optimized_at,
+            optimized_bytes,
+        };
+
+        let first = sweep(&files, &thumbs, vec![row(0, 0)]);
+        assert_eq!(first.report.checked, 1);
+        assert_eq!(first.report.skipped, 0);
+        let update = &first.updates[0];
+        assert!(update.optimized_at > 0, "the pass must record the file");
+        let after = fs::read(&path).unwrap();
+        assert_eq!(update.optimized_bytes, after.len() as i64);
+
+        // A second run trusts the registry: no file is read, no byte written.
+        let second = sweep(
+            &files,
+            &thumbs,
+            vec![row(update.optimized_at, update.optimized_bytes)],
+        );
+        assert_eq!(second.report.checked, 1);
+        assert_eq!(second.report.skipped, 1);
+        assert_eq!(second.report.compressed, 0);
+        assert!(second.updates.is_empty());
+        assert_eq!(fs::read(&path).unwrap(), after);
         let _ = fs::remove_dir_all(&root);
     }
 }

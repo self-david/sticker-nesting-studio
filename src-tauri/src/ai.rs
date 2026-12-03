@@ -416,6 +416,12 @@ pub struct Chat<'a> {
     pub system: &'a str,
     pub content: serde_json::Value,
     pub max_tokens: u32,
+    /// Ask Groq for its strict JSON mode. The reasoning models reject the whole
+    /// request with a 400 when their answer does not validate («Failed to
+    /// validate JSON»), which happens on and off with a long list, so the
+    /// vocabulary passes leave it off and `parse_merge_groups` reads the answer
+    /// itself.
+    pub json_mode: bool,
 }
 
 /// The user content for the vision call: the instructions plus the artwork.
@@ -432,16 +438,18 @@ pub async fn complete(
     key: &StoredKey,
     chat: &Chat<'_>,
 ) -> Result<String, CallError> {
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "model": chat.model,
         "temperature": 0.2,
         "max_tokens": chat.max_tokens,
-        "response_format": { "type": "json_object" },
         "messages": [
             { "role": "system", "content": chat.system },
             { "role": "user", "content": chat.content }
         ]
     });
+    if chat.json_mode {
+        body["response_format"] = serde_json::json!({ "type": "json_object" });
+    }
 
     let response = client
         .post(ENDPOINT)
@@ -602,8 +610,10 @@ pub fn parse_classifications(
 
 // ---------- one vocabulary, without reading a single image ----------
 
-/// Both passes answer with a short list of groups.
-pub const SUGGEST_MAX_TOKENS: u32 = 1024;
+/// The suggestion passes answer with a handful of groups, but the text model
+/// reasons first: with a small budget it spent every token thinking and wrote an
+/// empty message, so it gets room for both.
+pub const SUGGEST_MAX_TOKENS: u32 = 4096;
 pub const TAGS_SYSTEM: &str = "Eres un catalogador de pegatinas para una biblioteca \
 personal. Unificas el vocabulario de las etiquetas: agrupas las que significan lo mismo y eliges \
 la forma más clara en español. Respondes solo con JSON válido.";
@@ -730,10 +740,14 @@ Respondes solo con JSON válido.";
 
 const SERIES_RULES: &str = "Estas son todas las series de la biblioteca, de la más usada a la \
 menos usada.\n\
-Agrupa SOLO las que sean la misma obra escrita de distinta forma: mayúsculas, tildes, \
-erratas y el nombre corto frente al completo («Pokemon» / «Pokémon» / «Pókemon»).\n\
-No unas obras distintas, ni una saga con su secuela o su precuela («Toy Story» y \
-«Toy Story 2» son dos series diferentes).\n\
+Busca correlaciones y agrupa las que son la misma obra o la misma franquicia:\n\
+- la misma obra escrita de distinta forma: mayúsculas, tildes, erratas y el nombre corto \
+frente al completo («Pokemon» / «Pokémon» / «Pókemon»);\n\
+- una franquicia con sus entregas, temporadas o secuelas, cuando comparten el nombre \
+(«Dragon Ball» / «Dragon Ball Z» / «Dragon Ball Super», «Naruto» / «Naruto Shippuden»).\n\
+No unas obras sin relación entre sí aunque compartan género o estilo.\n\
+Son propuestas que el usuario acepta o descarta de una en una, así que sé completo con las \
+franquicias, pero no inventes parentescos.\n\
 El campo canonico debe ser EXACTAMENTE una de las series de la lista: la forma más usada \
 o la más conocida. Las variantes son las demás series de la lista que deben pasar a esa.\n\
 Si una serie no tiene variantes, no la devuelvas.\n\nSeries:";

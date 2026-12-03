@@ -1,10 +1,10 @@
-import type { FacetCount, LibraryInfo, TagCount } from "../types";
+import type { FacetCount, ImportProgress, LibraryInfo, TagCount } from "../types";
 import { useI18n } from "../lib/i18n";
 import { fmtBytes } from "../lib/format";
 
 interface Props {
-  view: "library" | "sheet";
-  onViewChange: (view: "library" | "sheet") => void;
+  view: "library" | "sheet" | "config";
+  onViewChange: (view: "library" | "sheet" | "config") => void;
   tags: TagCount[];
   activeTags: string[];
   onToggleTag: (tag: string) => void;
@@ -25,6 +25,8 @@ interface Props {
   /** Recompresses the stored artwork and converts any SVG left. */
   onOptimize: () => void;
   optimizeBusy: boolean;
+  /** How far the running storage pass has got. */
+  optimizeProgress: ImportProgress | null;
   onExportLibrary: () => void;
   onImportLibrary: () => void;
   /** A whole-library export or import is running. */
@@ -84,6 +86,7 @@ export function Sidebar({
   recalcBusy,
   onOptimize,
   optimizeBusy,
+  optimizeProgress,
   onExportLibrary,
   onImportLibrary,
   archiveBusy,
@@ -128,6 +131,13 @@ export function Sidebar({
           <span className="nav-dot" />
           {t("nav.ai")}
           {aiPending > 0 && <span className="nav-count">{aiPending}</span>}
+        </button>
+        <button
+          className={`nav-item${view === "config" ? " is-active" : ""}`}
+          onClick={() => onViewChange("config")}
+        >
+          <span className="nav-dot" />
+          {t("nav.settings")}
         </button>
       </nav>
 
@@ -231,7 +241,14 @@ export function Sidebar({
               disabled={optimizeBusy || info.count === 0}
               title={t("library.optimizeTitle")}
             >
-              {optimizeBusy ? t("library.optimizeBusy") : t("library.optimize")}
+              {optimizeBusy
+                ? optimizeProgress
+                  ? t("library.optimizeProgress", {
+                      done: optimizeProgress.done,
+                      total: optimizeProgress.total,
+                    })
+                  : t("library.optimizeBusy")
+                : t("library.optimize")}
             </button>
             <button
               className="ghost-btn"

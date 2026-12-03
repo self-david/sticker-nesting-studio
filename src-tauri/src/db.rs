@@ -120,6 +120,16 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
         ("hash", "ALTER TABLE stickers ADD COLUMN hash TEXT NOT NULL DEFAULT '';"),
         // The OCR of the artwork, filled by the vision model when it reads text.
         ("texto", "ALTER TABLE stickers ADD COLUMN texto TEXT NOT NULL DEFAULT '';"),
+        // The storage pass remembers the files it already saw and how big it
+        // left each one, so a second run never compresses the same PNG twice.
+        (
+            "optimized_at",
+            "ALTER TABLE stickers ADD COLUMN optimized_at INTEGER NOT NULL DEFAULT 0;",
+        ),
+        (
+            "optimized_bytes",
+            "ALTER TABLE stickers ADD COLUMN optimized_bytes INTEGER NOT NULL DEFAULT 0;",
+        ),
     ] {
         if !columns.iter().any(|c| c == name) {
             conn.execute_batch(ddl)?;
@@ -380,6 +390,10 @@ pub struct ArtworkRow {
     pub height_px: f64,
     pub dpi: f64,
     pub has_alpha: bool,
+    /// When the storage pass last looked at it (0 = never).
+    pub optimized_at: i64,
+    /// Size the pass left the file at, so an untouched file is recognised.
+    pub optimized_bytes: i64,
 }
 
 /// Where a sticker's artwork ended up after the pass, and how big it is now.
@@ -393,12 +407,15 @@ pub struct ArtworkUpdate {
     pub dpi: f64,
     pub has_alpha: bool,
     pub size_bytes: i64,
+    pub optimized_at: i64,
+    pub optimized_bytes: i64,
 }
 
 pub fn artwork_rows(conn: &Connection) -> Result<Vec<ArtworkRow>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, name, file_name, ext, kind, width_px, height_px, dpi, has_alpha
+            "SELECT id, name, file_name, ext, kind, width_px, height_px, dpi, has_alpha, \
+             optimized_at, optimized_bytes
              FROM stickers ORDER BY created_at",
         )
         .map_err(|e| e.to_string())?;
@@ -414,6 +431,8 @@ pub fn artwork_rows(conn: &Connection) -> Result<Vec<ArtworkRow>, String> {
                 height_px: r.get(6)?,
                 dpi: r.get(7)?,
                 has_alpha: r.get::<_, i64>(8)? != 0,
+                optimized_at: r.get(9)?,
+                optimized_bytes: r.get(10)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -428,7 +447,8 @@ pub fn apply_artwork(conn: &mut Connection, updates: &[ArtworkUpdate]) -> Result
     for update in updates {
         tx.execute(
             "UPDATE stickers SET file_name = ?2, ext = ?3, kind = ?4, width_px = ?5, \
-             height_px = ?6, dpi = ?7, has_alpha = ?8, size_bytes = ?9 WHERE id = ?1",
+             height_px = ?6, dpi = ?7, has_alpha = ?8, size_bytes = ?9, optimized_at = ?10, \
+             optimized_bytes = ?11 WHERE id = ?1",
             params![
                 update.id,
                 update.file_name,
@@ -439,6 +459,8 @@ pub fn apply_artwork(conn: &mut Connection, updates: &[ArtworkUpdate]) -> Result
                 update.dpi,
                 if update.has_alpha { 1 } else { 0 },
                 update.size_bytes,
+                update.optimized_at,
+                update.optimized_bytes,
             ],
         )
         .map_err(|e| e.to_string())?;

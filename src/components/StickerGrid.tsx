@@ -17,6 +17,8 @@ export interface GridGroup {
   key: string;
   label: string;
   items: Sticker[];
+  /** Folded away by the user: the header stays, the stickers do not. */
+  collapsed: boolean;
 }
 
 interface Props {
@@ -29,9 +31,19 @@ interface Props {
   onSelect: (id: string, event: React.MouseEvent) => void;
   /** Quick “add one copy to the sheet”, without leaving the library. */
   onAdd: (sticker: Sticker) => void;
+  /** Folds a group away, or brings it back. */
+  onToggleGroup: (key: string) => void;
 }
 
-export function StickerGrid({ groups, showHeaders, selected, query, onSelect, onAdd }: Props) {
+export function StickerGrid({
+  groups,
+  showHeaders,
+  selected,
+  query,
+  onSelect,
+  onAdd,
+  onToggleGroup,
+}: Props) {
   const { t, locale } = useI18n();
   const scrollRef = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
@@ -55,14 +67,27 @@ export function StickerGrid({ groups, showHeaders, selected, query, onSelect, on
     const cardH = cardW + INFO_H;
     const rowH = cardH + GAP;
 
-    const headers: { key: string; label: string; count: number; y: number }[] = [];
+    const headers: {
+      key: string;
+      label: string;
+      count: number;
+      collapsed: boolean;
+      y: number;
+    }[] = [];
     const rows: { y: number; items: Sticker[] }[] = [];
     let y = 0;
     for (const group of groups) {
       if (showHeaders) {
-        headers.push({ key: group.key, label: group.label, count: group.items.length, y });
+        headers.push({
+          key: group.key,
+          label: group.label,
+          count: group.items.length,
+          collapsed: group.collapsed,
+          y,
+        });
         y += HEADER_H;
       }
+      if (group.collapsed) continue;
       for (let index = 0; index < group.items.length; index += cols) {
         rows.push({ y, items: group.items.slice(index, index + cols) });
         y += rowH;
@@ -92,14 +117,21 @@ export function StickerGrid({ groups, showHeaders, selected, query, onSelect, on
     >
       <div className="grid-inner" style={{ height: layout.totalH }}>
         {layout.headers.map((header) => (
-          <div
+          <button
             key={`header-${header.key || "none"}`}
-            className="grid-group"
+            type="button"
+            className={`grid-group${header.collapsed ? " is-collapsed" : ""}`}
             style={{ transform: `translate3d(0, ${header.y}px, 0)` }}
+            aria-expanded={!header.collapsed}
+            title={header.collapsed ? t("group.expand") : t("group.collapse")}
+            onClick={() => onToggleGroup(header.key)}
           >
+            <span className="grid-group-chevron" aria-hidden="true">
+              {header.collapsed ? "▶" : "▼"}
+            </span>
             <span className="grid-group-label">{header.label}</span>
             <span className="grid-group-count">{header.count}</span>
-          </div>
+          </button>
         ))}
 
         {layout.rows.map((row) =>

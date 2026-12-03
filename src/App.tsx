@@ -23,6 +23,7 @@ import {
   importPaths,
   isTauri,
   onImportProgress,
+  onOptimizeProgress,
   libraryInfo,
   optimizeLibraryImages,
   recalcDpi,
@@ -72,6 +73,7 @@ import {
   type SheetCopy,
   type SheetSettings,
 } from "./lib/sheet";
+import { ConfigView } from "./components/ConfigView";
 import { Sidebar } from "./components/Sidebar";
 import { StickerGrid } from "./components/StickerGrid";
 import { DetailPanel } from "./components/DetailPanel";
@@ -96,7 +98,7 @@ interface CopySize {
 
 export default function App() {
   const { t } = useI18n();
-  const [view, setView] = useState<"library" | "sheet">("library");
+  const [view, setView] = useState<"library" | "sheet" | "config">("library");
   const [all, setAll] = useState<Sticker[]>([]);
   const [tags, setTags] = useState<TagCount[]>([]);
   const [info, setInfo] = useState<LibraryInfo | null>(null);
@@ -108,6 +110,8 @@ export default function App() {
   const [activeSerie, setActiveSerie] = useState<string | null>(null);
   const [activeTipo, setActiveTipo] = useState<string | null>(null);
   const [groupBy, setGroupBy] = useState<GroupBy | "none">("none");
+  // Group headers the user folded away; another grouping starts unfolded.
+  const [collapsedGroups, setCollapsedGroups] = useState<string[]>([]);
   const [selection, setSelection] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [importing, setImporting] = useState(false);
@@ -137,6 +141,7 @@ export default function App() {
   const [archiveBusy, setArchiveBusy] = useState(false);
   const [recalcBusy, setRecalcBusy] = useState(false);
   const [optimizeBusy, setOptimizeBusy] = useState(false);
+  const [optimizeProgress, setOptimizeProgress] = useState<ImportProgress | null>(null);
   const [archivePeek, setArchivePeek] = useState<{
     path: string;
     total: number;
@@ -154,14 +159,31 @@ export default function App() {
   );
   // Grouping reorders what is painted, so shift-click walks the visual order.
   const groups = useMemo(() => {
-    if (groupBy === "none") return [{ key: "", label: "", items: stickers }];
+    if (groupBy === "none") {
+      return [{ key: "", label: "", items: stickers, collapsed: false }];
+    }
     return groupStickers(stickers, groupBy).map((group) => ({
       key: group.key,
       items: group.items,
       label: group.key || (groupBy === "serie" ? t("facet.noSerie") : t("facet.noTipo")),
+      collapsed: collapsedGroups.includes(group.key),
     }));
-  }, [stickers, groupBy, t]);
-  const ordered = useMemo(() => visualOrder(groups), [groups]);
+  }, [stickers, groupBy, collapsedGroups, t]);
+  // Only what is painted takes part in a range selection.
+  const ordered = useMemo(
+    () => visualOrder(groups.filter((group) => !group.collapsed)),
+    [groups],
+  );
+
+  const toggleGroup = useCallback((key: string) => {
+    setCollapsedGroups((prev) =>
+      prev.includes(key) ? prev.filter((value) => value !== key) : [...prev, key],
+    );
+  }, []);
+
+  useEffect(() => {
+    setCollapsedGroups([]);
+  }, [groupBy]);
 
   const reload = useCallback(async () => {
     if (!isTauri) {
@@ -240,6 +262,8 @@ export default function App() {
   const optimizeArtwork = useCallback(async () => {
     if (!isTauri || optimizeBusy) return;
     setOptimizeBusy(true);
+    // Without the event bridge the pass still runs; it just shows no ticks.
+    const stop = await onOptimizeProgress(setOptimizeProgress).catch(() => () => {});
     try {
       const report = await optimizeLibraryImages();
       await reload();
@@ -252,16 +276,16 @@ export default function App() {
         n: report.compressed + report.converted,
         saved,
       });
-      setToast({
-        kind: "ok",
-        text:
-          report.converted > 0
-            ? `${done} · ${t("library.optimizeConverted", { n: report.converted })}`
-            : done,
-      });
+      const notes = [
+        report.converted > 0 ? t("library.optimizeConverted", { n: report.converted }) : "",
+        report.skipped > 0 ? t("library.optimizeSkipped", { n: report.skipped }) : "",
+      ].filter(Boolean);
+      setToast({ kind: "ok", text: notes.length ? `${done} · ${notes.join(" · ")}` : done });
     } catch (err) {
       setToast({ kind: "err", text: String(err) });
     } finally {
+      stop();
+      setOptimizeProgress(null);
       setOptimizeBusy(false);
     }
   }, [optimizeBusy, reload, t]);
@@ -1009,6 +1033,7 @@ export default function App() {
         recalcBusy={recalcBusy}
         onOptimize={() => void optimizeArtwork()}
         optimizeBusy={optimizeBusy}
+        optimizeProgress={optimizeProgress}
         onExportLibrary={() => void exportArchive()}
         onImportLibrary={() => void startArchiveImport()}
         archiveBusy={archiveBusy}
@@ -1044,6 +1069,8 @@ export default function App() {
             onClear={() => setSheetCopies([])}
             onNotify={(text, kind) => setToast({ kind, text })}
           />
+        ) : view === "config" ? (
+          <ConfigView />
         ) : (
           <>
             <header className="toolbar">
@@ -1169,6 +1196,7 @@ export default function App() {
                 query={parsed.active ? parsed : undefined}
                 onSelect={handleSelect}
                 onAdd={(sticker) => addStickerCopies(sticker, 1)}
+                onToggleGroup={toggleGroup}
               />
             )}
           </>
@@ -1240,6 +1268,10 @@ export default function App() {
         onUpdated={async () => {
           await reload();
           await refreshPending();
+        }}
+        onOpenConfig={() => {
+          setAiOpen(false);
+          setView("config");
         }}
       />
 

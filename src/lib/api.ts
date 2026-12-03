@@ -247,6 +247,8 @@ export interface OptimizeReport {
   converted: number;
   /** PNGs whose stream got smaller. */
   compressed: number;
+  /** Files an earlier pass already handled: they are not compressed again. */
+  skipped: number;
   bytesBefore: number;
   bytesAfter: number;
   failures: { name: string; message: string }[];
@@ -255,6 +257,13 @@ export interface OptimizeReport {
 /** Recompresses every stored PNG and turns old SVGs into PNGs. */
 export function optimizeLibraryImages(): Promise<OptimizeReport> {
   return invoke<OptimizeReport>("optimize_library");
+}
+
+/** Progress of the storage pass: one event per chunk of files. */
+export function onOptimizeProgress(
+  handler: (progress: ImportProgress) => void,
+): Promise<() => void> {
+  return listen<ImportProgress>("optimize:progress", (event) => handler(event.payload));
 }
 
 /** What a density pass found across the library. */

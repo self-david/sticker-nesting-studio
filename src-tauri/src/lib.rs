@@ -608,7 +608,7 @@ async fn ai_describe(
     fresh: Option<bool>,
 ) -> Result<ai::Report, String> {
     let Some((keys, model, _)) = ai::load(&state.root) else {
-        return Err("Añade al menos una clave de Groq en «Renombrar con IA».".to_string());
+        return Err("Añade al menos una clave de Groq en «Ajustes».".to_string());
     };
 
     let mut sources = Vec::new();
@@ -673,6 +673,7 @@ async fn ai_describe(
             system: ai::SYSTEM,
             content: ai::vision_content(&image),
             max_tokens: 300,
+            json_mode: true,
         };
         let outcome = ask_with_keys(&state, &client, &keys, &chat).await;
         match outcome {
@@ -739,7 +740,7 @@ fn save_answer(conn: &Connection, id: &str, answer: &ai::Answer) -> Result<(), S
 #[tauri::command]
 async fn ai_classify(state: State<'_, AppState>) -> Result<ai::Report, String> {
     let Some((keys, _, text_model)) = ai::load(&state.root) else {
-        return Err("Añade al menos una clave de Groq en «Renombrar con IA».".to_string());
+        return Err("Añade al menos una clave de Groq en «Ajustes».".to_string());
     };
 
     let (queue, mut series) = {
@@ -772,6 +773,7 @@ async fn ai_classify(state: State<'_, AppState>) -> Result<ai::Report, String> {
             system: ai::CLASSIFY_SYSTEM,
             content: ai::classify_content(&series, &inputs),
             max_tokens: ai::CLASSIFY_MAX_TOKENS,
+            json_mode: true,
         };
 
         let raw = match ask_with_keys(&state, &client, &keys, &chat).await {
@@ -836,7 +838,7 @@ async fn ask_text(
     content: serde_json::Value,
 ) -> Result<String, String> {
     let Some((keys, _, text_model)) = ai::load(&state.root) else {
-        return Err("Añade al menos una clave de Groq en «Renombrar con IA».".to_string());
+        return Err("Añade al menos una clave de Groq en «Ajustes».".to_string());
     };
     let client = ai::client()?;
     let chat = ai::Chat {
@@ -844,6 +846,9 @@ async fn ask_text(
         system,
         content,
         max_tokens: ai::SUGGEST_MAX_TOKENS,
+        // The strict mode is what Groq rejects on these long lists; the parser
+        // accepts the plain answer, fences included.
+        json_mode: false,
     };
     ask_with_keys(state, &client, &keys, &chat).await
 }
@@ -1040,12 +1045,29 @@ fn library_info(state: State<'_, AppState>) -> Result<LibraryInfo, String> {
     })
 }
 
+/// How many stored images are compressed before the rows are written and the
+/// window is told how far the pass has got.
+const OPTIMIZE_CHUNK: usize = 20;
+
+/// Progress of the storage pass: one event per chunk of files.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OptimizeProgress {
+    done: usize,
+    total: usize,
+}
+
 /// Applies the storage rules to everything the library already holds: every
 /// PNG is recompressed with oxipng and any SVG left from an older library is
-/// baked into a PNG. Files are processed off the UI thread; the rows change in
-/// one transaction once every file has been written.
+/// baked into a PNG. Files are processed off the UI thread, a few at a time,
+/// and each chunk is written before the next one starts, so the rows that were
+/// already compressed are never touched again and an interrupted pass resumes
+/// where it stopped instead of starting over.
 #[tauri::command]
-async fn optimize_library(state: State<'_, AppState>) -> Result<optimize::SweepReport, String> {
+async fn optimize_library(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<optimize::SweepReport, String> {
     let rows = {
         let conn = state.conn.lock().map_err(|e| e.to_string())?;
         db::artwork_rows(&conn)?
@@ -1055,15 +1077,41 @@ async fn optimize_library(state: State<'_, AppState>) -> Result<optimize::SweepR
     }
     let files = state.root.join("files");
     let thumbs = state.root.join("thumbs");
-    let sweep =
-        tauri::async_runtime::spawn_blocking(move || optimize::sweep(&files, &thumbs, rows))
-            .await
-            .map_err(|e| e.to_string())?;
-    if !sweep.updates.is_empty() {
-        let mut conn = state.conn.lock().map_err(|e| e.to_string())?;
-        db::apply_artwork(&mut conn, &sweep.updates)?;
+    let total = rows.len();
+    let mut report = optimize::SweepReport::default();
+    let mut remaining = rows.into_iter();
+
+    loop {
+        let chunk: Vec<db::ArtworkRow> = remaining.by_ref().take(OPTIMIZE_CHUNK).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        let (files, thumbs) = (files.clone(), thumbs.clone());
+        let made = tauri::async_runtime::spawn_blocking(move || {
+            optimize::sweep(&files, &thumbs, chunk)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if !made.updates.is_empty() {
+            let mut conn = state.conn.lock().map_err(|e| e.to_string())?;
+            db::apply_artwork(&mut conn, &made.updates)?;
+        }
+        report.checked += made.report.checked;
+        report.converted += made.report.converted;
+        report.compressed += made.report.compressed;
+        report.skipped += made.report.skipped;
+        report.bytes_before += made.report.bytes_before;
+        report.bytes_after += made.report.bytes_after;
+        report.failures.extend(made.report.failures);
+        let _ = app.emit(
+            "optimize:progress",
+            OptimizeProgress {
+                done: report.checked,
+                total,
+            },
+        );
     }
-    Ok(sweep.report)
+    Ok(report)
 }
 
 /// Reads the density of every raster sticker again, for the artwork imported
@@ -1355,6 +1403,7 @@ mod tests {
             report.checked += made.report.checked;
             report.converted += made.report.converted;
             report.compressed += made.report.compressed;
+            report.skipped += made.report.skipped;
             report.bytes_before += made.report.bytes_before;
             report.bytes_after += made.report.bytes_after;
             report.failures.extend(made.report.failures);
