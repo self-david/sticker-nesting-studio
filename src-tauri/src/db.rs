@@ -139,6 +139,19 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_stickers_serie ON stickers(serie);
          CREATE INDEX IF NOT EXISTS idx_stickers_tipo ON stickers(tipo);",
     )?;
+    // One-time migration: re-run the lossless pass on large PNGs with the
+    // stronger settings introduced later, so they get a real second chance.
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap_or(0);
+    if version < 2 {
+        let _ = conn.execute(
+            "UPDATE stickers SET optimized_at = 0, optimized_bytes = 0 \
+             WHERE ext = 'png' AND size_bytes > 1048576",
+            [],
+        );
+        let _ = conn.pragma_update(None, "user_version", 2);
+    }
     Ok(())
 }
 

@@ -100,10 +100,12 @@ pub fn compress_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
     if decoded_bytes(bytes).is_some_and(|size| size > MAX_DECODED_BYTES) {
         return Ok(bytes.to_vec());
     }
-    let mut options = oxipng::Options::from_preset(2);
+    let mut options = oxipng::Options::from_preset(3);
     // A sticker is not worth a minute of CPU: once the budget is gone the
-    // best stream found so far is kept, which is still lossless.
-    options.timeout = Some(std::time::Duration::from_millis(800));
+    // best stream found so far is kept, which is still lossless. Large files
+    // get a bigger budget, since 800 ms is not enough to walk them.
+    let timeout_ms = if bytes.len() > 1024 * 1024 { 4000 } else { 800 };
+    options.timeout = Some(std::time::Duration::from_millis(timeout_ms));
     oxipng::optimize_from_memory(bytes, &options)
         .map_err(|e| format!("No se pudo comprimir el PNG: {e}"))
 }
