@@ -1057,12 +1057,13 @@ struct OptimizeProgress {
     total: usize,
 }
 
-/// Applies the storage rules to everything the library already holds: every
-/// PNG is recompressed with oxipng and any SVG left from an older library is
-/// baked into a PNG. Files are processed off the UI thread, a few at a time,
-/// and each chunk is written before the next one starts, so the rows that were
-/// already compressed are never touched again and an interrupted pass resumes
-/// where it stopped instead of starting over.
+/// One pass over the whole library, behind one button. Each file gets the rule
+/// its format needs: PNGs (and any SVG left from an older library) go through
+/// oxipng losslessly, and a large PNG that oxipng cannot shrink is re-encoded
+/// as WebP (transparent) or JPEG (opaque); JPEG and WebP photos are re-encoded
+/// with loss at the same quality. Files are processed off the UI thread, a few
+/// at a time, and each chunk is written before the next one starts, so an
+/// interrupted pass resumes where it stopped instead of starting over.
 #[tauri::command]
 async fn optimize_library(
     app: tauri::AppHandle,
@@ -1077,21 +1078,24 @@ async fn optimize_library(
     }
     let files = state.root.join("files");
     let thumbs = state.root.join("thumbs");
-    let total = rows.len();
+    // Stored PNG/SVG artwork first; the lossy photo pass then owns JPEG/WebP.
+    let (artwork, photos): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .partition(|row| matches!(row.ext.to_ascii_lowercase().as_str(), "png" | "svg"));
+    let total = artwork.len() + photos.len();
     let mut report = optimize::SweepReport::default();
-    let mut remaining = rows.into_iter();
 
+    let mut remaining = artwork.into_iter();
     loop {
         let chunk: Vec<db::ArtworkRow> = remaining.by_ref().take(OPTIMIZE_CHUNK).collect();
         if chunk.is_empty() {
             break;
         }
         let (files, thumbs) = (files.clone(), thumbs.clone());
-        let made = tauri::async_runtime::spawn_blocking(move || {
-            optimize::sweep(&files, &thumbs, chunk)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+        let made =
+            tauri::async_runtime::spawn_blocking(move || optimize::sweep(&files, &thumbs, chunk))
+                .await
+                .map_err(|e| e.to_string())?;
         if !made.updates.is_empty() {
             let mut conn = state.conn.lock().map_err(|e| e.to_string())?;
             db::apply_artwork(&mut conn, &made.updates)?;
@@ -1099,6 +1103,7 @@ async fn optimize_library(
         report.checked += made.report.checked;
         report.converted += made.report.converted;
         report.compressed += made.report.compressed;
+        report.lossy += made.report.lossy;
         report.skipped += made.report.skipped;
         report.bytes_before += made.report.bytes_before;
         report.bytes_after += made.report.bytes_after;
@@ -1111,56 +1116,30 @@ async fn optimize_library(
             },
         );
     }
-    Ok(report)
-}
 
-/// Lossy pass over JPEG/WebP photos above 1 MB. PNG and SVG are left to the
-/// lossless pass, so this only re-encodes photos and keeps the smaller result.
-#[tauri::command]
-async fn optimize_photos(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-) -> Result<optimize::SweepReport, String> {
-    let rows = {
-        let conn = state.conn.lock().map_err(|e| e.to_string())?;
-        db::artwork_rows(&conn)?
-    };
-    // Only photos are handled by this pass; PNG/SVG belong to the lossless one.
-    let rows: Vec<_> = rows
-        .into_iter()
-        .filter(|row| matches!(row.ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "webp"))
-        .collect();
-    if rows.is_empty() {
-        return Ok(optimize::SweepReport::default());
-    }
-    let files = state.root.join("files");
-    let total = rows.len();
-    let mut report = optimize::SweepReport::default();
-    let mut remaining = rows.into_iter();
-
+    let mut remaining = photos.into_iter();
     loop {
         let chunk: Vec<db::ArtworkRow> = remaining.by_ref().take(OPTIMIZE_CHUNK).collect();
         if chunk.is_empty() {
             break;
         }
         let files = files.clone();
-        let made = tauri::async_runtime::spawn_blocking(move || {
-            optimize::sweep_photos(&files, chunk)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+        let made = tauri::async_runtime::spawn_blocking(move || optimize::sweep_photos(&files, chunk))
+            .await
+            .map_err(|e| e.to_string())?;
         if !made.updates.is_empty() {
             let mut conn = state.conn.lock().map_err(|e| e.to_string())?;
             db::apply_artwork(&mut conn, &made.updates)?;
         }
         report.checked += made.report.checked;
+        report.lossy += made.report.lossy;
         report.compressed += made.report.compressed;
         report.skipped += made.report.skipped;
         report.bytes_before += made.report.bytes_before;
         report.bytes_after += made.report.bytes_after;
         report.failures.extend(made.report.failures);
         let _ = app.emit(
-            "optimize_photos:progress",
+            "optimize:progress",
             OptimizeProgress {
                 done: report.checked,
                 total,
@@ -1562,8 +1541,7 @@ pub fn run() {
             delete_stickers,
             library_info,
             recalc_dpi,
-                         optimize_library,
-             optimize_photos,
+            optimize_library,
             sticker_contour,
             nest_sheet,
             export_sheet_pdf,
@@ -1579,3 +1557,4 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error al iniciar Sticker Nesting Studio");
 }
+

@@ -1,7 +1,9 @@
-//! How the artwork is kept on disk. Every sticker lives as a PNG: an SVG is
-//! baked at 300 dpi for the size it declares, and every PNG goes through
-//! oxipng, which only rewrites the compression stream. Pixels, colours and
-//! alpha are untouched, so nothing on the sheet changes.
+//! How the artwork is kept on disk. An SVG is baked at 300 dpi for the size it
+//! declares, and every PNG goes through oxipng, which only rewrites the
+//! compression stream: pixels, colours and alpha are untouched. Only when a
+//! large PNG has nothing left for oxipng to squeeze is it re-encoded with loss
+//! (WebP when transparent, JPEG when opaque), and only if that really shrinks
+//! it. JPEG and WebP photos go through the same lossy encoder.
 
 use crate::{db, importer};
 use serde::Serialize;
@@ -183,6 +185,8 @@ pub struct SweepReport {
     pub checked: usize,
     pub converted: usize,
     pub compressed: usize,
+    /// Large PNGs (or SVGs baked into one) that were re-encoded with loss.
+    pub lossy: usize,
     /// Files a previous pass already handled: they are not compressed again.
     pub skipped: usize,
     pub bytes_before: u64,
@@ -207,6 +211,8 @@ struct Done {
     after: u64,
     converted: bool,
     compressed: bool,
+    /// The smaller file came from the lossy encoder, not from oxipng.
+    lossy: bool,
     /// Nothing was read or written: already done, or a format kept as it came.
     skipped: bool,
     update: Option<db::ArtworkUpdate>,
@@ -218,6 +224,7 @@ fn untouched(size: u64) -> Done {
         after: size,
         converted: false,
         compressed: false,
+        lossy: false,
         skipped: true,
         update: None,
     }
@@ -235,8 +242,8 @@ fn sweep_one(row: &db::ArtworkRow, files: &Path, thumbs: &Path) -> Result<Done, 
     if ext != "svg" && row.optimized_at > 0 && row.optimized_bytes == disk as i64 {
         return Ok(untouched(disk));
     }
-    // JPEG and WebP are already compressed lossily: re-encoding them would lose
-    // quality, so they are left byte for byte as they are.
+    // JPEG and WebP photos were already compressed lossily once: they belong to
+    // the photo pass of the same sweep, not to this one.
     if ext != "png" && ext != "svg" {
         return Ok(untouched(disk));
     }
@@ -245,8 +252,22 @@ fn sweep_one(row: &db::ArtworkRow, files: &Path, thumbs: &Path) -> Result<Done, 
     let before = bytes.len() as u64;
 
     if ext == "svg" {
-        let (png, stored_ext) = prepare_bytes(&bytes, "svg")?;
-        let png = compress_png(&png).unwrap_or(png);
+        let (png, _) = prepare_bytes(&bytes, "svg")?;
+        let mut png = compress_png(&png).unwrap_or(png);
+        // A large vector baked at 300 dpi is a photo-sized PNG: when oxipng has
+        // nothing left to squeeze it gets the same lossy chance as a stored
+        // PNG, and the vector's soft edges are usually transparent.
+        let mut stored_ext = "png".to_string();
+        let mut lossy = false;
+        if png.len() as u64 >= PHOTO_MIN_BYTES {
+            if let Ok((smaller, new_ext)) = compress_png_lossy(&png, true) {
+                if smaller.len() < png.len() {
+                    png = smaller;
+                    stored_ext = new_ext.to_string();
+                    lossy = true;
+                }
+            }
+        }
         let file_name = format!("{}.{stored_ext}", row.id);
         let target = files.join(&file_name);
         write_replacing(&target, &png)?;
@@ -263,6 +284,7 @@ fn sweep_one(row: &db::ArtworkRow, files: &Path, thumbs: &Path) -> Result<Done, 
             after: png.len() as u64,
             converted: true,
             compressed: false,
+            lossy,
             skipped: false,
             update: Some(db::ArtworkUpdate {
                 id: row.id.clone(),
@@ -280,10 +302,35 @@ fn sweep_one(row: &db::ArtworkRow, files: &Path, thumbs: &Path) -> Result<Done, 
         });
     }
 
-    let smaller = compress_png(&bytes)?;
+    let mut smaller = compress_png(&bytes)?;
+    let mut stored_ext = ext.clone();
+    let mut lossy = false;
+    // oxipng keeps the pixels: when it cannot shrink a large PNG, the only way
+    // left is re-encoding it with loss, which is what the photo pass does.
+    if smaller.len() >= bytes.len() && bytes.len() as u64 >= PHOTO_MIN_BYTES {
+        let (reencoded, new_ext) = compress_png_lossy(&bytes, row.has_alpha)?;
+        if reencoded.len() < bytes.len() {
+            smaller = reencoded;
+            stored_ext = new_ext.to_string();
+            lossy = true;
+        }
+    }
     let compressed = smaller.len() < bytes.len();
+    let file_name = if lossy {
+        let stem = Path::new(&row.file_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&row.file_name);
+        format!("{stem}.{stored_ext}")
+    } else {
+        row.file_name.clone()
+    };
     if compressed {
-        write_replacing(&path, &smaller)?;
+        let target = files.join(&file_name);
+        write_replacing(&target, &smaller)?;
+        if file_name != row.file_name {
+            let _ = fs::remove_file(&path);
+        }
     }
     // The grid loads the preview far more often than the artwork, so the same
     // pass tightens it as well.
@@ -291,19 +338,22 @@ fn sweep_one(row: &db::ArtworkRow, files: &Path, thumbs: &Path) -> Result<Done, 
     if thumb.is_file() {
         let _ = optimize_file(&thumb);
     }
-    let after = fs::metadata(&path).map(|m| m.len()).unwrap_or(before);
+    let after = fs::metadata(files.join(&file_name))
+        .map(|m| m.len())
+        .unwrap_or(before);
     Ok(Done {
         before,
         after,
         converted: false,
         compressed,
+        lossy,
         skipped: false,
         // Seen and finished, even when the stream was already tight: the next
         // pass must not spend its time on it again.
         update: Some(db::ArtworkUpdate {
             id: row.id.clone(),
-            file_name: row.file_name.clone(),
-            ext: ext.clone(),
+            file_name,
+            ext: stored_ext,
             kind: row.kind.clone(),
             width_px: row.width_px,
             height_px: row.height_px,
@@ -360,6 +410,9 @@ pub fn sweep(files: &Path, thumbs: &Path, rows: Vec<db::ArtworkRow>) -> Sweep {
                                 if done.compressed {
                                     report.compressed += 1;
                                 }
+                                if done.lossy {
+                                    report.lossy += 1;
+                                }
                                 if done.skipped {
                                     report.skipped += 1;
                                 }
@@ -393,6 +446,7 @@ pub fn sweep(files: &Path, thumbs: &Path, rows: Vec<db::ArtworkRow>) -> Sweep {
         report.checked += part_report.checked;
         report.converted += part_report.converted;
         report.compressed += part_report.compressed;
+        report.lossy += part_report.lossy;
         report.skipped += part_report.skipped;
         report.bytes_before += part_report.bytes_before;
         report.bytes_after += part_report.bytes_after;
@@ -507,10 +561,35 @@ pub fn sweep_photos(files: &Path, rows: Vec<db::ArtworkRow>) -> Sweep {
         }
     }
 
-    Sweep { report, updates }
+        Sweep { report, updates }
 }
 
-#[cfg(test)]
+// --- lossy pass for large PNGs ---------------------------------------------
+
+/// Re-encodes a large PNG with loss: WebP (quality 85, keeps alpha) when the
+/// artwork has transparency, JPEG (quality 85) otherwise. Returns the bytes
+/// and the new extension. The caller replaces the file only if it shrinks.
+pub fn compress_png_lossy(bytes: &[u8], has_alpha: bool) -> Result<(Vec<u8>, &'static str), String> {
+    let img = image::load_from_memory(bytes)
+        .map_err(|e| format!("No se pudo leer la imagen: {e}"))?;
+    let mut out = Vec::new();
+    if has_alpha {
+        let rgba = img.to_rgba8();
+        let encoder = webp::Encoder::from_rgba(rgba.as_raw(), rgba.width(), rgba.height());
+        let mem = encoder.encode(PHOTO_QUALITY as f32);
+        out.extend_from_slice(&mem);
+        Ok((out, "webp"))
+    } else {
+        let mut encoder =
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, PHOTO_QUALITY);
+        encoder
+            .encode_image(&img)
+            .map_err(|e| format!("No se pudo recomprimir el PNG: {e}"))?;
+        Ok((out, "jpg"))
+    }
+}
+
+ #[cfg(test)]
 mod tests {
     use super::*;
 

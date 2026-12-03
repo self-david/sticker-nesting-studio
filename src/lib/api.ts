@@ -247,6 +247,8 @@ export interface OptimizeReport {
   converted: number;
   /** PNGs whose stream got smaller. */
   compressed: number;
+  /** Large PNGs re-encoded with loss as WebP or JPEG. */
+  lossy: number;
   /** Files an earlier pass already handled: they are not compressed again. */
   skipped: number;
   bytesBefore: number;
@@ -264,18 +266,6 @@ export function onOptimizeProgress(
   handler: (progress: ImportProgress) => void,
 ): Promise<() => void> {
   return listen<ImportProgress>("optimize:progress", (event) => handler(event.payload));
-}
-
-/** Recompresses JPEG/WebP photos (>= 1 MB) with lossy encoding. */
-export function optimizeLibraryPhotos(): Promise<OptimizeReport> {
-  return invoke<OptimizeReport>("optimize_photos");
-}
-
-/** Progress of the photo pass: one event per chunk of files. */
-export function onOptimizePhotosProgress(
-  handler: (progress: ImportProgress) => void,
-): Promise<() => void> {
-  return listen<ImportProgress>("optimize_photos:progress", (event) => handler(event.payload));
 }
 
 /** What a density pass found across the library. */

@@ -26,8 +26,6 @@ import {
   onOptimizeProgress,
   libraryInfo,
   optimizeLibraryImages,
-  optimizeLibraryPhotos,
-  onOptimizePhotosProgress,
   recalcDpi,
   listSeries,
   listStickers,
@@ -147,8 +145,6 @@ export default function App() {
   const [recalcBusy, setRecalcBusy] = useState(false);
   const [optimizeBusy, setOptimizeBusy] = useState(false);
   const [optimizeProgress, setOptimizeProgress] = useState<ImportProgress | null>(null);
-  const [optimizePhotosBusy, setOptimizePhotosBusy] = useState(false);
-  const [optimizePhotosProgress, setOptimizePhotosProgress] = useState<ImportProgress | null>(null);
   const [archivePeek, setArchivePeek] = useState<{
     path: string;
     total: number;
@@ -293,8 +289,9 @@ export default function App() {
     }
   }, [recalcBusy, reload, t]);
 
-  // One explicit pass over the stored artwork: lossless for PNG, and the SVGs
-  // left by older libraries become PNGs so the sheet never renders a vector.
+  // One explicit pass over the stored artwork: PNG lossless, the SVGs left by
+  // older libraries become PNGs, a large PNG that does not shrink is re-encoded
+  // as WebP/JPEG, and the JPEG/WebP photos are recompressed with loss.
   const optimizeArtwork = useCallback(async () => {
     if (!isTauri || optimizeBusy) return;
     setOptimizeBusy(true);
@@ -314,6 +311,7 @@ export default function App() {
       });
       const notes = [
         report.converted > 0 ? t("library.optimizeConverted", { n: report.converted }) : "",
+        report.lossy > 0 ? t("library.optimizeLossy", { n: report.lossy }) : "",
         report.skipped > 0 ? t("library.optimizeSkipped", { n: report.skipped }) : "",
       ].filter(Boolean);
       setToast({ kind: "ok", text: notes.length ? `${done} · ${notes.join(" · ")}` : done });
@@ -325,37 +323,6 @@ export default function App() {
       setOptimizeBusy(false);
     }
   }, [optimizeBusy, reload, t]);
-
-  // Lossy pass over JPEG/WebP photos above 1 MB: PNG and SVG are left to the
-  // lossless pass, so this only re-encodes photos and keeps the smaller result.
-  const optimizePhotos = useCallback(async () => {
-    if (!isTauri || optimizePhotosBusy) return;
-    setOptimizePhotosBusy(true);
-    const stop = await onOptimizePhotosProgress(setOptimizePhotosProgress).catch(() => () => {});
-    try {
-      const report = await optimizeLibraryPhotos();
-      await reload();
-      if (report.failures.length > 0) {
-        setToast({ kind: "err", text: t("library.optimizeFailed", { n: report.failures.length }) });
-        return;
-      }
-      const saved = fmtBytes(Math.max(0, report.bytesBefore - report.bytesAfter));
-      const done = t("library.optimizePhotosDone", {
-        n: report.compressed,
-        saved,
-      });
-      const notes = [
-        report.skipped > 0 ? t("library.optimizeSkipped", { n: report.skipped }) : "",
-      ].filter(Boolean);
-      setToast({ kind: "ok", text: notes.length ? `${done} · ${notes.join(" · ")}` : done });
-    } catch (err) {
-      setToast({ kind: "err", text: String(err) });
-    } finally {
-      stop();
-      setOptimizePhotosProgress(null);
-      setOptimizePhotosBusy(false);
-    }
-  }, [optimizePhotosBusy, reload, t]);
 
   useEffect(() => {
     if (!toast) return;
@@ -1101,9 +1068,6 @@ export default function App() {
         onOptimize={() => void optimizeArtwork()}
         optimizeBusy={optimizeBusy}
         optimizeProgress={optimizeProgress}
-        onOptimizePhotos={() => void optimizePhotos()}
-        optimizePhotosBusy={optimizePhotosBusy}
-        optimizePhotosProgress={optimizePhotosProgress}
         onExportLibrary={() => void exportArchive()}
         onImportLibrary={() => void startArchiveImport()}
         archiveBusy={archiveBusy}

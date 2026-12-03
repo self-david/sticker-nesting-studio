@@ -152,6 +152,26 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
         );
         let _ = conn.pragma_update(None, "user_version", 2);
     }
+    // One-time migration: the lossy PNG pass (WebP/JPEG) is new, so large PNGs
+    // that the lossless pass already marked must get a second chance.
+    if version < 3 {
+        let _ = conn.execute(
+            "UPDATE stickers SET optimized_at = 0, optimized_bytes = 0 \
+             WHERE ext = 'png' AND size_bytes > 1048576",
+            [],
+        );
+        let _ = conn.pragma_update(None, "user_version", 3);
+    }
+    // One-time migration: the single pass now falls back to the lossy encoder
+    // when oxipng cannot shrink a large PNG, so those files get that chance.
+    if version < 4 {
+        let _ = conn.execute(
+            "UPDATE stickers SET optimized_at = 0, optimized_bytes = 0 \
+             WHERE ext = 'png' AND size_bytes > 1048576",
+            [],
+        );
+        let _ = conn.pragma_update(None, "user_version", 4);
+    }
     Ok(())
 }
 
