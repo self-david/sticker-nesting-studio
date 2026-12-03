@@ -12,6 +12,9 @@ coverage/
 src-tauri/target/
 src-tauri/gen/schemas/
 
+# Clave de firma de las actualizaciones: nunca se publica.
+.keys/
+
 *.log
 .DS_Store
 Thumbs.db

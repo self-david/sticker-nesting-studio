@@ -35,8 +35,20 @@
       }
     }
   },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/self-david/sticker-nesting-studio/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEZEMTIwMEE5MjcyMEE5OEQKUldTTnFTQW5xUUFTL2U0czFXRUsvUEtDUG5FYXNYejVpQnJmU2h3NHE5R21qbUlOcVVXaWl4cTIK",
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": ["msi"],
     "icon": [
       "icons/32x32.png",

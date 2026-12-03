@@ -1,0 +1,107 @@
+name: Release
+
+# Publica una actualizacion: compila y firma el instalador en Windows, genera
+# `latest.json` y crea la release que consulta la app en
+# `plugins.updater.endpoints` (releases/latest/download/latest.json).
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Etiqueta a publicar, por ejemplo v0.4.3"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    name: Instalador firmado y latest.json
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Dependencias
+        run: bun install --frozen-lockfile
+
+      # Comparar antes de compilar: una etiqueta que no coincide con la version
+      # produce un latest.json con una version que la app nunca instala.
+      - name: La etiqueta coincide con la version
+        shell: bash
+        env:
+          TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${TAG:-$GITHUB_REF_NAME}"
+          version=$(node -p "require('./package.json').version")
+          if [ "v$version" != "$tag" ]; then
+            echo "::error::La etiqueta $tag no coincide con la version $version; sube la version en package.json, src-tauri/Cargo.toml y src-tauri/tauri.conf.json antes del tag."
+            exit 1
+          fi
+
+      - name: Hay clave de firma
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::Falta el secreto TAURI_SIGNING_PRIVATE_KEY (contenido de .keys/updater.key): sin firma la app no puede instalar la actualizacion."
+            exit 1
+          fi
+
+      - name: Compilar y firmar
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: bun run app:build
+
+      - name: Generar latest.json
+        shell: bash
+        env:
+          TAG: ${{ github.event.inputs.tag }}
+        run: node scripts/latest-json.mjs --tag "${TAG:-$GITHUB_REF_NAME}"
+
+      - name: Crear la release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${TAG:-$GITHUB_REF_NAME}"
+          bundle="src-tauri/target/release/bundle"
+          # rust-cache puede restaurar instaladores de una version anterior:
+          # solo se publican los de la version de este build.
+          version=$(node -p "require('./package.json').version")
+          shopt -s nullglob
+          files=(
+            "$bundle/latest.json"
+            "$bundle"/msi/*_"$version"_*.msi
+            "$bundle"/msi/*_"$version"_*.msi.sig
+            "$bundle"/nsis/*_"$version"_*.exe
+            "$bundle"/nsis/*_"$version"_*.exe.sig
+          )
+          if [ ! -f "$bundle/latest.json" ]; then
+            echo "::error::Falta $bundle/latest.json; el paso anterior no lo genero."
+            exit 1
+          fi
+          gh release create "$tag" "${files[@]}" \
+            --title "Sticker Nesting Studio $tag" \
+            --generate-notes
