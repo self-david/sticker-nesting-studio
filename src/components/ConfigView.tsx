@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { AiKeyCheck, AiKeyInfo, AiStatus } from "../types";
 import {
   aiAddKey,
@@ -168,6 +168,9 @@ function UpdateCard() {
   const { t } = useI18n();
   const [version, setVersion] = useState("");
   const [update, setUpdate] = useState<Update | null>(null);
+  // The instance behind the state above, so it can be closed from a callback
+  // instead of from inside a state updater.
+  const liveUpdate = useRef<Update | null>(null);
   const [state, setState] = useState<"idle" | "checking" | "current" | "available" | "installing">(
     "idle",
   );
@@ -180,6 +183,10 @@ function UpdateCard() {
     try {
       if (force) forgetUpdateCheck();
       const found = await checkForUpdate();
+      // An Update holds a resource on the Rust side until it is installed, so
+      // the previous answer is released before this one takes its place.
+      if (liveUpdate.current && liveUpdate.current !== found) void liveUpdate.current.close();
+      liveUpdate.current = found;
       setUpdate(found);
       setState(found ? "available" : "current");
     } catch (err) {

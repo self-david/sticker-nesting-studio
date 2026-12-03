@@ -91,6 +91,8 @@ import { BulkClassification } from "./components/BulkClassification";
 interface Toast {
   kind: "ok" | "err";
   text: string;
+  /** Turns the whole toast into a shortcut for what the text points at. */
+  onClick?: () => void;
 }
 
 interface CopySize {
@@ -229,7 +231,18 @@ export default function App() {
     checkForUpdate()
       .then((update) => {
         if (update) {
-          setToast({ kind: "ok", text: t("update.toast", { version: update.version }) });
+          // Never talk over a toast that is already up: it may be an error.
+          setToast(
+            (prev) =>
+              prev ?? {
+                kind: "ok",
+                text: t("update.toast", { version: update.version }),
+                onClick: () => {
+                  setToast(null);
+                  setView("config");
+                },
+              },
+          );
         }
       })
       .catch(() => {
@@ -1334,7 +1347,14 @@ export default function App() {
 
       {ask && <ConfirmDialog message={ask.message} onAnswer={answerConfirm} />}
 
-      {toast && <div className={`toast ${toast.kind}`}>{toast.text}</div>}
+      {toast && (
+        <div
+          className={`toast ${toast.kind}${toast.onClick ? " action" : ""}`}
+          onClick={toast.onClick}
+        >
+          {toast.text}
+        </div>
+      )}
     </div>
   );
 }

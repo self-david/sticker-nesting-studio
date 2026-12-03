@@ -2040,6 +2040,15 @@ button {
   color: #fecaca;
 }
 
+/* A toast that is also a shortcut to the screen it mentions. */
+.toast.action {
+  cursor: pointer;
+}
+
+.toast.action:hover {
+  background: var(--panel-2);
+}
+
 /* ---------- AI rename section ---------- */
 
 .ai-backdrop {
