@@ -1,6 +1,6 @@
 [package]
 name = "stickers-print"
-version = "0.4.0"
+version = "0.4.1"
 description = "Sticker Nesting Studio"
 authors = ["you"]
 edition = "2021"
@@ -27,6 +27,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 uuid = { version = "1", features = ["v4"] }
 resvg = "0.50.0"
 oxipng = "10.2"
+webp = "0.3.1"
 flate2 = "1.1.11"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 base64 = "0.22"

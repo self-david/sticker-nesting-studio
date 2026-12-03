@@ -400,9 +400,127 @@ pub fn sweep(files: &Path, thumbs: &Path, rows: Vec<db::ArtworkRow>) -> Sweep {
     Sweep { report, updates }
 }
 
+// --- lossy pass for JPEG/WebP photos ----------------------------------------
+
+/// Only photos above this size are worth re-encoding: smaller ones gain almost
+/// nothing and the re-encode can even grow them.
+const PHOTO_MIN_BYTES: u64 = 1024 * 1024;
+/// Quality used when a JPEG/WebP photo is re-encoded. High enough to keep the
+/// artwork printable, low enough to shrink a 1 MB+ photo.
+const PHOTO_QUALITY: u8 = 85;
+
+/// Re-encodes a JPEG or WebP photo at a fixed quality. Returns an error if the
+/// file cannot be decoded or re-encoded; the caller decides whether to keep going.
+pub fn compress_photo(bytes: &[u8], ext: &str) -> Result<Vec<u8>, String> {
+    let img = image::load_from_memory(bytes)
+        .map_err(|e| format!("No se pudo leer la imagen: {e}"))?;
+    let mut out = Vec::new();
+    match ext {
+        "jpg" | "jpeg" => {
+            let mut encoder =
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, PHOTO_QUALITY);
+            encoder
+                .encode_image(&img)
+                .map_err(|e| format!("No se pudo recomprimir el JPEG: {e}"))?;
+        }
+        "webp" => {
+            let rgba = img.to_rgba8();
+            let encoder = webp::Encoder::from_rgba(rgba.as_raw(), rgba.width(), rgba.height());
+            let mem = encoder.encode(PHOTO_QUALITY as f32);
+            out.extend_from_slice(&mem);
+        }
+        _ => return Ok(bytes.to_vec()),
+    }
+    Ok(out)
+}
+
+/// Lossy pass over the library's photos. PNG and SVG are left to the lossless
+/// pass, so this only touches JPEG and WebP. Files already seen at the same
+/// size are skipped, and a photo that does not shrink is left untouched.
+pub fn sweep_photos(files: &Path, rows: Vec<db::ArtworkRow>) -> Sweep {
+    let mut report = SweepReport::default();
+    let mut updates = Vec::new();
+
+    for row in rows {
+        report.checked += 1;
+        let ext = row.ext.to_ascii_lowercase();
+        if !matches!(ext.as_str(), "jpg" | "jpeg" | "webp") {
+            report.skipped += 1;
+            continue;
+        }
+        let path = files.join(&row.file_name);
+        let disk = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if disk < PHOTO_MIN_BYTES {
+            report.skipped += 1;
+            continue;
+        }
+        if row.optimized_at > 0 && row.optimized_bytes == disk as i64 {
+            report.skipped += 1;
+            continue;
+        }
+
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let bytes = fs::read(&path).map_err(|e| format!("No se pudo leer la imagen: {e}"))?;
+            let before = bytes.len() as u64;
+            let smaller = compress_photo(&bytes, &ext)?;
+            let compressed = !smaller.is_empty() && smaller.len() < bytes.len();
+            if compressed {
+                write_replacing(&path, &smaller)?;
+            }
+            let after = fs::metadata(&path).map(|m| m.len()).unwrap_or(before);
+            Ok((before, after, compressed))
+        }));
+
+        match outcome {
+            Ok(Ok((before, after, compressed))) => {
+                report.bytes_before += before;
+                report.bytes_after += after;
+                if compressed {
+                    report.compressed += 1;
+                } else {
+                    report.skipped += 1;
+                }
+                updates.push(db::ArtworkUpdate {
+                    id: row.id.clone(),
+                    file_name: row.file_name.clone(),
+                    ext: ext.clone(),
+                    kind: row.kind.clone(),
+                    width_px: row.width_px,
+                    height_px: row.height_px,
+                    dpi: row.dpi,
+                    has_alpha: row.has_alpha,
+                    size_bytes: after as i64,
+                    optimized_at: now_ms(),
+                    optimized_bytes: after as i64,
+                });
+            }
+            Ok(Err(message)) => report.failures.push(SweepFailure {
+                name: row.name.clone(),
+                message,
+            }),
+            Err(_) => report.failures.push(SweepFailure {
+                name: row.name.clone(),
+                message: "La imagen hizo fallar al compresor".into(),
+            }),
+        }
+    }
+
+    Sweep { report, updates }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A large, hard-to-compress image so the input reliably exceeds 1 MB.
+    fn big_image() -> image::RgbaImage {
+        let mut img = image::RgbaImage::new(2048, 1536);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            let v = ((x.wrapping_mul(7919) ^ y.wrapping_mul(104729)) & 0xff) as u8;
+            *px = image::Rgba([v, v.wrapping_add(37), v.wrapping_add(91), 255]);
+        }
+        img
+    }
 
     #[test]
     fn an_svg_becomes_a_png_at_its_declared_size() {
@@ -551,5 +669,69 @@ mod tests {
         assert!(second.updates.is_empty());
         assert_eq!(fs::read(&path).unwrap(), after);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compress_photo_shrinks_a_large_jpeg() {
+        let dyn_img = image::DynamicImage::ImageRgba8(big_image());
+        let mut input = Vec::new();
+        {
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut input, 100);
+            enc.encode_image(&dyn_img).unwrap();
+        }
+        assert!(
+            input.len() > 1024 * 1024,
+            "jpeg input must exceed 1 MB, got {}",
+            input.len()
+        );
+        let original = image::load_from_memory(&input).unwrap().to_rgba8();
+
+        let out = compress_photo(&input, "jpg").unwrap();
+        assert!(
+            out.len() < input.len(),
+            "jpeg did not shrink: {} vs {}",
+            out.len(),
+            input.len()
+        );
+        let decoded = image::load_from_memory(&out).unwrap().to_rgba8();
+        assert_eq!(decoded.dimensions(), original.dimensions());
+        let mut maxdiff = 0u8;
+        for (a, b) in original.pixels().zip(decoded.pixels()) {
+            for c in 0..3 {
+                maxdiff = maxdiff.max((a.0[c] as i32 - b.0[c] as i32).abs() as u8);
+            }
+        }
+        assert!(maxdiff <= 80, "jpeg pixels changed too much: maxdiff {maxdiff}");
+    }
+
+    #[test]
+    fn compress_photo_shrinks_a_large_webp() {
+        let img = big_image();
+        let encoder = webp::Encoder::from_rgba(img.as_raw(), img.width(), img.height());
+        let mem = encoder.encode(100.0);
+        let input = mem.to_vec();
+        assert!(
+            input.len() > 1024 * 1024,
+            "webp input must exceed 1 MB, got {}",
+            input.len()
+        );
+        let original = image::load_from_memory(&input).unwrap().to_rgba8();
+
+        let out = compress_photo(&input, "webp").unwrap();
+        assert!(
+            out.len() < input.len(),
+            "webp did not shrink: {} vs {}",
+            out.len(),
+            input.len()
+        );
+        let decoded = image::load_from_memory(&out).unwrap().to_rgba8();
+        assert_eq!(decoded.dimensions(), original.dimensions());
+        let mut maxdiff = 0u8;
+        for (a, b) in original.pixels().zip(decoded.pixels()) {
+            for c in 0..3 {
+                maxdiff = maxdiff.max((a.0[c] as i32 - b.0[c] as i32).abs() as u8);
+            }
+        }
+        assert!(maxdiff <= 80, "webp pixels changed too much: maxdiff {maxdiff}");
     }
 }

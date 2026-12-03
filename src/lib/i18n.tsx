@@ -108,6 +108,10 @@ export const es = {
   "library.optimizeFailed": "No se pudieron procesar {{n}} archivos",
   "library.optimizeProgress": "Comprimiendo {{done}} de {{total}}…",
   "library.optimizeSkipped": "{{n}} ya estaban comprimidas",
+  "library.optimizePhotos": "Comprimir fotos (JPEG/WebP)",
+  "library.optimizePhotosTitle":
+    "Recomprime con pérdida las fotos JPEG/WebP de más de 1 MB; no toca PNG ni SVG",
+  "library.optimizePhotosDone": "{{n}} fotos comprimidas · {{saved}} menos",
   "library.export": "Exportar biblioteca…",
   "library.exportTitle": "Guardar la biblioteca en un archivo .zip",
   "library.import": "Importar biblioteca…",
@@ -429,6 +433,10 @@ const en: Record<MessageKey, string> = {
   "library.optimizeFailed": "{{n}} files could not be processed",
   "library.optimizeProgress": "Compressing {{done}} of {{total}}…",
   "library.optimizeSkipped": "{{n}} were already compressed",
+  "library.optimizePhotos": "Compress photos (JPEG/WebP)",
+  "library.optimizePhotosTitle":
+    "Lossily recompresses JPEG/WebP photos above 1 MB; leaves PNG and SVG untouched",
+  "library.optimizePhotosDone": "{{n}} photos compressed · {{saved}} smaller",
   "library.export": "Export library…",
   "library.exportTitle": "Save the library as a .zip file",
   "library.import": "Import library…",

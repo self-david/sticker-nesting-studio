@@ -266,6 +266,18 @@ export function onOptimizeProgress(
   return listen<ImportProgress>("optimize:progress", (event) => handler(event.payload));
 }
 
+/** Recompresses JPEG/WebP photos (>= 1 MB) with lossy encoding. */
+export function optimizeLibraryPhotos(): Promise<OptimizeReport> {
+  return invoke<OptimizeReport>("optimize_photos");
+}
+
+/** Progress of the photo pass: one event per chunk of files. */
+export function onOptimizePhotosProgress(
+  handler: (progress: ImportProgress) => void,
+): Promise<() => void> {
+  return listen<ImportProgress>("optimize_photos:progress", (event) => handler(event.payload));
+}
+
 /** What a density pass found across the library. */
 export interface DpiReport {
   checked: number;

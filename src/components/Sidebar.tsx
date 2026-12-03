@@ -27,6 +27,11 @@ interface Props {
   optimizeBusy: boolean;
   /** How far the running storage pass has got. */
   optimizeProgress: ImportProgress | null;
+  /** Lossy pass over JPEG/WebP photos above 1 MB. */
+  onOptimizePhotos: () => void;
+  optimizePhotosBusy: boolean;
+  /** How far the running photo pass has got. */
+  optimizePhotosProgress: ImportProgress | null;
   onExportLibrary: () => void;
   onImportLibrary: () => void;
   /** A whole-library export or import is running. */
@@ -87,6 +92,9 @@ export function Sidebar({
   onOptimize,
   optimizeBusy,
   optimizeProgress,
+  onOptimizePhotos,
+  optimizePhotosBusy,
+  optimizePhotosProgress,
   onExportLibrary,
   onImportLibrary,
   archiveBusy,
@@ -249,6 +257,21 @@ export function Sidebar({
                     })
                   : t("library.optimizeBusy")
                 : t("library.optimize")}
+            </button>
+            <button
+              className="ghost-btn"
+              onClick={onOptimizePhotos}
+              disabled={optimizePhotosBusy || info.count === 0}
+              title={t("library.optimizePhotosTitle")}
+            >
+              {optimizePhotosBusy
+                ? optimizePhotosProgress
+                  ? t("library.optimizeProgress", {
+                      done: optimizePhotosProgress.done,
+                      total: optimizePhotosProgress.total,
+                    })
+                  : t("library.optimizeBusy")
+                : t("library.optimizePhotos")}
             </button>
             <button
               className="ghost-btn"
