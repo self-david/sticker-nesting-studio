@@ -92,7 +92,6 @@ jobs:
           version=$(node -p "require('./package.json').version")
           shopt -s nullglob
           files=(
-            "$bundle/latest.json"
             "$bundle"/msi/*_"$version"_*.msi
             "$bundle"/msi/*_"$version"_*.msi.sig
             "$bundle"/nsis/*_"$version"_*.exe
@@ -102,6 +101,19 @@ jobs:
             echo "::error::Falta $bundle/latest.json; el paso anterior no lo genero."
             exit 1
           fi
-          gh release create "$tag" "${files[@]}" \
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::No hay instaladores de la version $version que publicar."
+            exit 1
+          fi
+          # GitHub guarda los assets con los espacios como puntos; se suben con
+          # ese mismo nombre para que la URL de latest.json resuelva.
+          stage="$bundle/upload"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp "$bundle/latest.json" "$stage/latest.json"
+          for file in "${files[@]}"; do
+            cp "$file" "$stage/$(basename "$file" | tr ' ' '.')"
+          done
+          gh release create "$tag" "$stage"/* \
             --title "Sticker Nesting Studio $tag" \
             --generate-notes

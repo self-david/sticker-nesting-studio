@@ -68,6 +68,11 @@ function minisignKeyId(blob, label) {
   return Buffer.from(bytes.subarray(2, 10)).reverse().toString("hex").toUpperCase();
 }
 
+/** GitHub stores release assets with the spaces of the file name as dots. */
+function assetName(file) {
+  return basename(file).replace(/ /g, ".");
+}
+
 function platformFor(file) {
   const name = basename(file).toLowerCase();
   if (/aarch64|arm64/.test(name)) return "windows-aarch64";
@@ -161,7 +166,7 @@ const platforms = {};
 for (const [platform, { installer, signature }] of [...picked].sort()) {
   platforms[platform] = {
     signature,
-    url: `https://github.com/${repo}/releases/download/${tag}/${encodeURIComponent(basename(installer))}`,
+    url: `https://github.com/${repo}/releases/download/${tag}/${encodeURIComponent(assetName(installer))}`,
   };
 }
 
