@@ -7,6 +7,7 @@ mod nest;
 mod optimize;
 mod pdf;
 mod project;
+mod publish;
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -1360,6 +1361,102 @@ fn delete_saved_sheet(state: State<'_, AppState>, id: String) -> Result<usize, S
     db::delete_sheet(&conn, &id)
 }
 
+/// Settings of the static site published on Cloudflare Pages: the form the
+/// card shows, without the token travelling back to the webview.
+#[tauri::command]
+fn publish_status(state: State<'_, AppState>) -> Result<publish::Status, String> {
+    Ok(publish::status(&state.root))
+}
+
+#[tauri::command]
+fn publish_save(
+    state: State<'_, AppState>,
+    settings: publish::Input,
+) -> Result<publish::Status, String> {
+    publish::configure(&state.root, settings)
+}
+
+/// Opens Cloudflare inside the app, on the token page with the two needed
+/// permissions already marked.
+#[tauri::command]
+async fn publish_open_cloudflare(app: tauri::AppHandle) -> Result<(), String> {
+    // On Windows, building a webview window from a synchronous command
+    // deadlocks and leaves it blank: build it on a worker thread.
+    tauri::async_runtime::spawn_blocking(move || publish::open_cloudflare(&app))
+        .await
+        .map_err(|e| format!("No se pudo abrir la ventana de Cloudflare: {e}"))?
+}
+
+/// Saves the token captured from that window and fills the Account ID with the
+/// account the token belongs to.
+#[tauri::command]
+async fn publish_connect(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    token: String,
+) -> Result<publish::Status, String> {
+    let root = state.root.clone();
+    publish::connect(&root, &token, Some(&app)).await
+}
+
+/// The domains (zones) of the account, for the list in Settings.
+#[tauri::command]
+async fn publish_zones(state: State<'_, AppState>) -> Result<Vec<publish::Zone>, String> {
+    let root = state.root.clone();
+    publish::zones(&root).await
+}
+
+/// Builds the site from the library and uploads it to Cloudflare Pages.
+#[tauri::command]
+async fn publish_deploy(
+    state: State<'_, AppState>,
+) -> Result<publish::DeployReport, String> {
+    let root = state.root.clone();
+    let stickers = {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        db::list(&conn, &root, "", &[], "recent")?
+    };
+    let mut store = publish::load(&root);
+    publish::deploy(&root, &mut store, &stickers).await
+}
+
+/// Builds the site and serves it on a local port so the user can preview it.
+#[tauri::command]
+async fn publish_preview(state: State<'_, AppState>) -> Result<String, String> {
+    let root = state.root.clone();
+    let stickers = {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        db::list(&conn, &root, "", &[], "recent")?
+    };
+    let store = publish::load(&root);
+    tauri::async_runtime::spawn_blocking(move || publish::preview(&root, &store, &stickers))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Adds the custom domain to the Pages project and explains the DNS record.
+#[tauri::command]
+async fn publish_domain(
+    state: State<'_, AppState>,
+    domain: String,
+    zone_id: String,
+) -> Result<publish::DomainReport, String> {
+    let root = state.root.clone();
+    let mut store = publish::load(&root);
+    publish::set_domain(&root, &mut store, &domain, &zone_id).await
+}
+
+/// Reads a group link built by the site: the stickers and how many of each.
+#[tauri::command]
+fn publish_order_link(
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<publish::OrderDraft, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let stickers = db::list(&conn, &state.root, "", &[], "recent")?;
+    publish::order_from(&stickers, &text)
+}
+
 #[tauri::command]
 fn reveal_library(state: State<'_, AppState>) -> Result<(), String> {
     #[cfg(target_os = "windows")]
@@ -1478,6 +1575,8 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
+        // Opens the Cloudflare dashboard links in the system browser.
+        .plugin(tauri_plugin_opener::init())
         // Checks GitHub for a newer release and installs it on request.
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -1552,6 +1651,15 @@ pub fn run() {
             open_saved_sheet,
             rename_saved_sheet,
             delete_saved_sheet,
+            publish_status,
+            publish_save,
+            publish_open_cloudflare,
+            publish_connect,
+            publish_zones,
+            publish_deploy,
+            publish_preview,
+            publish_domain,
+            publish_order_link,
             reveal_library
         ])
         .run(tauri::generate_context!())

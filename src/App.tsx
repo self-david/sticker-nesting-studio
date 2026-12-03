@@ -76,6 +76,7 @@ import {
 } from "./lib/sheet";
 import { ConfigView } from "./components/ConfigView";
 import { Sidebar } from "./components/Sidebar";
+import { FacetFilters } from "./components/FacetFilters";
 import { StickerGrid } from "./components/StickerGrid";
 import { DetailPanel } from "./components/DetailPanel";
 import { SheetView } from "./components/SheetView";
@@ -941,6 +942,26 @@ export default function App() {
     setToast({ kind: "ok", text: t("sheet.newSheetDone") });
   }, [confirmAction, sheetCopies.length, t]);
 
+  // A group link built by the published site: the app owns the sheet it turns
+  // into, so pasting it adds every sticker with the quantities it carries.
+  const loadOrderIntoSheet = useCallback(
+    (items: { stickerId: string; qty: number }[]) => {
+      const byId = new Map(all.map((sticker) => [sticker.id, sticker]));
+      const copies = items.flatMap((item) => {
+        const sticker = byId.get(item.stickerId);
+        return sticker ? copiesFromSticker(sticker, item.qty, sheetSettings.areaCm2) : [];
+      });
+      if (copies.length === 0) {
+        setToast({ kind: "err", text: t("publish.orderMissing") });
+        return;
+      }
+      setSheetCopies((prev) => [...prev, ...copies]);
+      setView("sheet");
+      setToast({ kind: "ok", text: t("publish.orderLoaded", { n: copies.length }) });
+    },
+    [all, sheetSettings.areaCm2, t],
+  );
+
   const removeLocalSheet = useCallback(
     async (sheet: SavedSheet) => {
       if (!(await confirmAction(t("sheet.sheetsDeleteConfirm", { name: sheet.name })))) return;
@@ -1049,17 +1070,6 @@ export default function App() {
       <Sidebar
         view={view}
         onViewChange={setView}
-        tags={tags}
-        activeTags={activeTags}
-        onToggleTag={toggleTag}
-        onClearTags={() => setActiveTags([])}
-        series={series}
-        tipos={tipos}
-        activeSerie={activeSerie}
-        activeTipo={activeTipo}
-        onSelectSerie={setActiveSerie}
-        onSelectTipo={setActiveTipo}
-        onReviewSeries={() => setSeriesOpen(true)}
         info={info}
         sheetCount={sheetCopies.length}
         onOpenFolder={() => void revealLibrary()}
@@ -1104,7 +1114,7 @@ export default function App() {
             onNotify={(text, kind) => setToast({ kind, text })}
           />
         ) : view === "config" ? (
-          <ConfigView />
+          <ConfigView onOrder={loadOrderIntoSheet} />
         ) : (
           <>
             <header className="toolbar">
@@ -1128,6 +1138,21 @@ export default function App() {
               </div>
 
               <div className="toolbar-right">
+                {view === "library" && (
+                  <FacetFilters
+                    series={series}
+                    tipos={tipos}
+                    tags={tags}
+                    activeSerie={activeSerie}
+                    activeTipo={activeTipo}
+                    activeTags={activeTags}
+                    onSelectSerie={setActiveSerie}
+                    onSelectTipo={setActiveTipo}
+                    onToggleTag={toggleTag}
+                    onClearTags={() => setActiveTags([])}
+                    onReviewSeries={() => setSeriesOpen(true)}
+                  />
+                )}
                 <span className="count-label">{countLabel}</span>
                 <label className="sort">
                   <span>{t("group.label")}</span>
