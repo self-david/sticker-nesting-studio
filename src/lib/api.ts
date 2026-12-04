@@ -15,6 +15,7 @@ import type {
   TagCount,
 } from "../types";
 import type { SheetCopy, SheetSettings } from "./sheet";
+import { sheetFileName } from "./sheet";
 import { hydrateProject, projectCopies, type LoadedProject, type LoadedProjectPayload } from "./project";
 
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -268,6 +269,15 @@ export function onOptimizeProgress(
   return listen<ImportProgress>("optimize:progress", (event) => handler(event.payload));
 }
 
+/** Progress of the series and type pass: one event per batch of stickers. */
+export function onClassifyProgress(
+  handler: (progress: ImportProgress) => void,
+): Promise<() => void> {
+  return listen<ImportProgress>("ai:classify-progress", (event) =>
+    handler(event.payload),
+  );
+}
+
 /** What a density pass found across the library. */
 export interface DpiReport {
   checked: number;
@@ -288,6 +298,10 @@ export function recalcDpi(): Promise<DpiReport> {
 
 export interface PdfExportItem {
   path: string;
+  /** The sticker's name, so a missing file is reported by name. */
+  name: string;
+  /** Background under this copy; `""` means none. */
+  bg: string;
   /** Top-left of the footprint on the page, the cut line included. */
   xMm: number;
   yMm: number;
@@ -306,14 +320,63 @@ export interface PdfExportPage {
   items: PdfExportItem[];
 }
 
-export async function pickPdfPath(defaultName: string): Promise<string | null> {
+/** A sheet export: the PDF it always produced, or the editable SVG. */
+export async function pickSheetExport(
+  title: string,
+  defaultName: string,
+): Promise<string | null> {
   const picked = await save({
-    title: "Exportar PDF",
+    title,
     defaultPath: defaultName,
-    filters: [{ name: "PDF", extensions: ["pdf"] }],
+    filters: [
+      { name: "PDF", extensions: ["pdf"] },
+      { name: "SVG editable", extensions: ["svg"] },
+    ],
   });
   if (typeof picked !== "string" || !picked) return null;
-  return /\.pdf$/i.test(picked) ? picked : `${picked}.pdf`;
+  // The extension names the format, and a name typed without one keeps making
+  // the PDF the export button has always produced.
+  if (/\.svg$/i.test(picked)) return picked;
+  if (/\.pdf$/i.test(picked)) return picked;
+  return `${picked}.pdf`;
+}
+
+/** The artwork files of a sheet that are no longer on disk. Writes nothing. */
+export function checkSheetArtwork(paths: string[]): Promise<string[]> {
+  return invoke<string[]>("check_sheet_artwork", { paths });
+}
+
+/** Picks where a sticker's original file is saved, with its own extension. */
+export async function pickArtworkPath(name: string, ext: string): Promise<string | null> {
+  const extension = (ext || "png").replace(/^\./, "").toLowerCase();
+  const picked = await save({
+    title: "Guardar sticker",
+    // A sticker name can carry characters Windows rejects in a file name.
+    defaultPath: sheetFileName(name, "sticker", extension),
+    filters: [{ name: extension.toUpperCase(), extensions: [extension] }],
+  });
+  if (typeof picked !== "string" || !picked) return null;
+  return new RegExp(`\\.${extension}$`, "i").test(picked)
+    ? picked
+    : `${picked}.${extension}`;
+}
+
+/**
+ * Copies the sticker's own file, never its preview: a right click must hand
+ * over the artwork that gets printed.
+ */
+export function saveStickerOriginal(source: string, destination: string): Promise<string> {
+  return invoke<string>("save_artwork", { source, destination });
+}
+
+/** Shows that sticker's file in the file manager, with it already picked. */
+export function revealArtwork(path: string): Promise<void> {
+  return invoke<void>("reveal_artwork", { path });
+}
+
+/** Puts that sticker's original artwork on the clipboard, not the preview. */
+export function copyArtwork(path: string): Promise<void> {
+  return invoke<void>("copy_artwork", { path });
 }
 
 export function exportSheetPdf(
@@ -326,6 +389,31 @@ export function exportSheetPdf(
   stickerBg: string,
 ): Promise<string> {
   return invoke<string>("export_sheet_pdf", {
+    path,
+    pages,
+    cutLines,
+    outlineWidthMm,
+    outlinePaddingMm,
+    outlineColor,
+    stickerBg,
+  });
+}
+
+/**
+ * The same sheet as an editable SVG, one file per page. The PDF layout, cut
+ * lines and sticker background are kept, but every copy stays in its own group
+ * so it can be moved, resized or recoloured in a vector editor.
+ */
+export function exportSheetSvg(
+  path: string,
+  pages: PdfExportPage[],
+  cutLines: boolean,
+  outlineWidthMm: number,
+  outlinePaddingMm: number,
+  outlineColor: string,
+  stickerBg: string,
+): Promise<string> {
+  return invoke<string>("export_sheet_svg", {
     path,
     pages,
     cutLines,
@@ -423,6 +511,39 @@ export function deleteSavedSheet(id: string): Promise<number> {
   return invoke<number>("delete_saved_sheet", { id });
 }
 
+/** A sheet layout kept by name, so it is reused by the next sheet. */
+export interface SheetTemplate {
+  id: string;
+  name: string;
+  updatedAt: number;
+}
+
+export function listSheetTemplates(): Promise<SheetTemplate[]> {
+  return invoke<SheetTemplate[]>("list_sheet_templates");
+}
+
+/** Saves the settings under a name; an existing id is overwritten. */
+export function saveSheetTemplate(
+  id: string | null,
+  name: string,
+  settings: SheetSettings,
+): Promise<SheetTemplate> {
+  return invoke<SheetTemplate>("save_sheet_template", {
+    id,
+    name,
+    settings: JSON.stringify(settings),
+  });
+}
+
+export async function openSheetTemplate(id: string): Promise<SheetSettings> {
+  const payload = await invoke<string>("open_sheet_template", { id });
+  return JSON.parse(payload) as SheetSettings;
+}
+
+export function deleteSheetTemplate(id: string): Promise<number> {
+  return invoke<number>("delete_sheet_template", { id });
+}
+
 export interface NestCopyInput {
   id: string;
   path: string;
@@ -488,6 +609,16 @@ export function stickerContour(
     heightMm,
     paddingMm,
   });
+}
+
+/** Ids of the stickers whose cut line is their own rectangle. */
+export function rectangularStickers(): Promise<string[]> {
+  return invoke<string[]>("rectangular_stickers");
+}
+
+/** Forgets every decision: the next scan decides the whole library again. */
+export function resetRectangular(): Promise<number> {
+  return invoke<number>("reset_rectangular");
 }
 
 export async function pickImages(): Promise<string[]> {

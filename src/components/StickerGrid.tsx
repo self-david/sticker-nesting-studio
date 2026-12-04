@@ -4,6 +4,7 @@ import { assetUrl } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { matchedFacets, matchedTags, type ParsedQuery } from "../lib/search";
 import { fmtMm } from "../lib/format";
+import { stickerRotation, useRotationTick } from "../lib/orientation";
 import { Thumb } from "./Thumb";
 
 const GAP = 14;
@@ -31,6 +32,8 @@ interface Props {
   onSelect: (id: string, event: React.MouseEvent) => void;
   /** Quick “add one copy to the sheet”, without leaving the library. */
   onAdd: (sticker: Sticker) => void;
+  /** Right click on a card: the menu about its original file, not the preview. */
+  onMenu: (sticker: Sticker, x: number, y: number) => void;
   /** Folds a group away, or brings it back. */
   onToggleGroup: (key: string) => void;
 }
@@ -42,9 +45,12 @@ export function StickerGrid({
   query,
   onSelect,
   onAdd,
+  onMenu,
   onToggleGroup,
 }: Props) {
   const { t, locale } = useI18n();
+  // A turn picked in the detail panel redraws every card's preview.
+  useRotationTick();
   const scrollRef = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [scrollTop, setScrollTop] = useState(0);
@@ -168,10 +174,20 @@ export function StickerGrid({
                   top: 0,
                 }}
                 onClick={(e) => onSelect(sticker.id, e)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  onMenu(sticker, e.clientX, e.clientY);
+                }}
                 title={sticker.name}
               >
                 <div className="card-thumb" style={{ height: layout.cardW }}>
-                  <Thumb src={thumb} ext={sticker.ext} alt={sticker.name} />
+                  <Thumb
+                    src={thumb}
+                    ext={sticker.ext}
+                    alt={sticker.name}
+                    turn={stickerRotation(sticker.id)}
+                    aspect={sticker.widthMm / sticker.heightMm}
+                  />
                   {chips.length > 0 && (
                     <div className="card-matches">
                       {chips.slice(0, 3).map((chip) => (

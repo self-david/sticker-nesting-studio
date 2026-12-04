@@ -9,6 +9,7 @@ import {
   MIN_PAPER_MM,
   MIN_SIZE_MM,
   clamp,
+  copyBackground,
   maxMarginMm,
   normalizeColor,
   pageDimensions,
@@ -17,15 +18,23 @@ import {
 import { emptyLayout, layoutStats, nestSheet, type SheetLayout } from "../lib/nest";
 import {
   assetUrl,
+  checkSheetArtwork,
+  deleteSheetTemplate,
   exportSheetPdf,
-  pickPdfPath,
+  exportSheetSvg,
+  listSheetTemplates,
+  openSheetTemplate,
+  pickSheetExport,
+  saveSheetTemplate,
   stickerContour,
   type PdfExportPage,
+  type SheetTemplate,
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { fmtMm, round1 } from "../lib/format";
 import { Thumb } from "./Thumb";
 import { StickerPicker } from "./StickerPicker";
+import { NameDialog } from "./NameDialog";
 import { RulerPanel } from "./RulerPanel";
 import { pxPerMm as storedPxPerMm, rememberPxPerMm } from "../lib/scale";
 import {
@@ -43,6 +52,10 @@ interface Props {
   onAddSticker: (sticker: Sticker, quantity: number) => void;
   onGoLibrary: () => void;
   onUpdateCopy: (id: string, patch: Partial<Pick<SheetCopy, "widthMm" | "heightMm">>) => void;
+  /** Paints one copy with its own background; absent follows the sheet. */
+  onUpdateBg: (id: string, bg: string | undefined) => void;
+  /** Gives every copy on the sheet the background set above. */
+  onApplyBg: () => void;
   onDuplicate: (id: string) => void;
   onRotate: (id: string) => void;
   /** Gives every copy on the sheet the area set above. */
@@ -60,6 +73,8 @@ interface Props {
   onConfirm: (message: string) => Promise<boolean>;
   onOpenProjectFolder: () => void;
   onRemove: (id: string) => void;
+  /** Right click on a copy: the menu about its original file, not the preview. */
+  onMenu: (copy: SheetCopy, x: number, y: number) => void;
   onClear: () => void;
   onNotify: (text: string, kind: "ok" | "err") => void;
 }
@@ -134,6 +149,8 @@ export function SheetView({
   onAddSticker,
   onGoLibrary,
   onUpdateCopy,
+  onUpdateBg,
+  onApplyBg,
   onDuplicate,
   onRotate,
   onApplyArea,
@@ -147,6 +164,7 @@ export function SheetView({
   onConfirm,
   onOpenProjectFolder,
   onRemove,
+  onMenu,
   onClear,
   onNotify,
 }: Props) {
@@ -170,6 +188,8 @@ export function SheetView({
   // Which half of the screen the last click came from.
   const pickedOnSheet = useRef(false);
   const [exporting, setExporting] = useState(false);
+  // Copies whose artwork file is no longer on disk, named before exporting.
+  const [missing, setMissing] = useState<SheetCopy[] | null>(null);
   const [contours, setContours] = useState<Record<string, ContourPolygon[]>>(() =>
     cachedContours(),
   );
@@ -365,6 +385,10 @@ export function SheetView({
       heightMm: layout.pageH,
       items: placements.map((p) => ({
         path: p.copy.filePath || p.copy.thumbPath,
+        name: p.copy.name,
+        // Resolved here, so a cleared background never falls back to the
+        // sheet's colour inside the writer.
+        bg: copyBackground(p.copy, settings),
         xMm: p.x,
         yMm: p.y,
         rotation: p.rotation,
@@ -374,10 +398,39 @@ export function SheetView({
         artHMm: p.copy.heightMm,
       })),
     }));
-  }, [layout]);
+  }, [layout, settings]);
+
+  // The file each placed copy prints from. The sheet stores that path when it
+  // is saved, so a compression pass or a deleted sticker can leave it stale.
+  const artworkPaths = useMemo(
+    () => [
+      ...new Set(
+        exportPages.flatMap((page) => page.items.map((item) => item.path)).filter(Boolean),
+      ),
+    ],
+    [exportPages],
+  );
 
   const handleExport = async () => {
     if (exporting || exportPages.length === 0) return;
+    // One missing file stops the whole PDF, so the names come first: the user
+    // decides whether to drop those copies or to import the stickers again.
+    try {
+      const gone = await checkSheetArtwork(artworkPaths);
+      if (gone.length > 0) {
+        const paths = new Set(gone);
+        setMissing(
+          layout.pages
+            .flat()
+            .map((placement) => placement.copy)
+            .filter((copy) => paths.has(copy.filePath || copy.thumbPath)),
+        );
+        return;
+      }
+    } catch {
+      // A probe that cannot run never blocks the export: the writer itself
+      // still names the sticker it cannot read.
+    }
     if (layout.unplaced.length > 0) {
       const proceed = await onConfirm(
         t("sheet.exportPartial", { n: layout.unplaced.length, placed: stats.placed }),
@@ -385,10 +438,16 @@ export function SheetView({
       if (!proceed) return;
     }
     try {
-      const target = await pickPdfPath(sheetFileName(sheetName, "hoja-stickers", "pdf"));
+      const target = await pickSheetExport(
+        t("sheet.exportTitle"),
+        sheetFileName(sheetName, "hoja-stickers", "pdf"),
+      );
       if (!target) return;
       setExporting(true);
-      const saved = await exportSheetPdf(
+      // The chosen extension picks the format: the same sheet, either as the PDF
+      // that always came out or as an editable SVG.
+      const svg = /\.svg$/i.test(target);
+      const saved = await (svg ? exportSheetSvg : exportSheetPdf)(
         target,
         exportPages,
         settings.cutLines,
@@ -397,7 +456,13 @@ export function SheetView({
         settings.outlineColor,
         settings.stickerBg,
       );
-      onNotify(t("sheet.exported", { path: saved, n: exportPages.length }), "ok");
+      onNotify(
+        t(svg ? "sheet.exportedSvg" : "sheet.exported", {
+          path: saved,
+          n: exportPages.length,
+        }),
+        "ok",
+      );
     } catch (err) {
       onNotify(String(err), "err");
     } finally {
@@ -517,6 +582,10 @@ export function SheetView({
                       else itemsRef.current.delete(p.copy.id);
                     }}
                     onClick={() => pickOnSheet(p.copy.id)}
+                    onContextMenu={(event) => {
+                      event.preventDefault();
+                      onMenu(p.copy, event.clientX, event.clientY);
+                    }}
                     style={{
                       left: p.x * scale,
                       top: p.y * scale,
@@ -537,7 +606,7 @@ export function SheetView({
                         transform: `rotate(${p.rotation}deg)`,
                       }}
                     >
-                      {shape && settings.stickerBg !== "" && (
+                      {shape && copyBackground(p.copy, settings) !== "" && (
                         <svg
                           className="sheet-outline sheet-sticker-bg"
                           viewBox="0 0 1 1"
@@ -549,7 +618,10 @@ export function SheetView({
                             <path
                               key={i}
                               d={polygonPath(polygon)}
-                              style={{ fill: settings.stickerBg, stroke: "none" }}
+                              style={{
+                                fill: copyBackground(p.copy, settings),
+                                stroke: "none",
+                              }}
                             />
                           ))}
                         </svg>
@@ -836,6 +908,20 @@ export function SheetView({
               </div>
             )}
 
+            {/* The field above is the sheet's default; this paints it under the
+                copies already placed without touching their own colours. */}
+            {settings.cutLines && copies.length > 0 && (
+              <div className="area-actions">
+                <button
+                  className="ghost-btn small-btn"
+                  onClick={onApplyBg}
+                  title={t("sheet.bgApplyHint")}
+                >
+                  {t("sheet.bgApply", { n: copies.length })}
+                </button>
+              </div>
+            )}
+
             <div className="sheet-two">
               <label className="sheet-field">
                 <span className="field-label">{t("sheet.margin")}</span>
@@ -912,11 +998,25 @@ export function SheetView({
               {t("sheet.copiesTitle")} · {copies.length}
             </span>
             {copies.length > 0 && (
-              <button className="link-btn" onClick={onClear}>
+              <button
+                className="link-btn"
+                onClick={() => {
+                  void onConfirm(t("sheet.clearConfirm", { n: copies.length })).then((yes) => {
+                    if (yes) onClear();
+                  });
+                }}
+              >
                 {t("sheet.clear")}
               </button>
             )}
           </div>
+
+          <SheetTemplates
+            settings={settings}
+            onSettings={onSettings}
+            onConfirm={onConfirm}
+            onNotify={onNotify}
+          />
 
           <div className="copy-list">
             {copies.length === 0 && <p className="muted small copy-empty">{t("sheet.copiesNone")}</p>}
@@ -931,7 +1031,14 @@ export function SheetView({
                 onClick={() => selectCopy(copy.id)}
               >
                 <div className="copy-thumb">
-                  <Thumb src={assetUrl(copy.thumbPath)} ext={copy.ext} alt={copy.name} compact />
+                  <Thumb
+                    src={assetUrl(copy.thumbPath)}
+                    ext={copy.ext}
+                    alt={copy.name}
+                    compact
+                    turn={copy.rotation}
+                    aspect={copy.widthMm / copy.heightMm}
+                  />
                 </div>
                 <div className="copy-main">
                   <span className="copy-name" title={copy.name}>
@@ -957,6 +1064,25 @@ export function SheetView({
                   </div>
                 </div>
                 <div className="copy-actions">
+                  {/* This copy's own background: Alt+click leaves it without
+                      any, so one sticker can sit on the paper untouched. */}
+                  <input
+                    className={`color-input copy-bg${
+                      copyBackground(copy, settings) === "" ? " is-none" : ""
+                    }`}
+                    type="color"
+                    value={copyBackground(copy, settings) || "#ffffff"}
+                    title={t("sheet.copyBgHint")}
+                    aria-label={`${copy.name} · ${t("sheet.stickerBg")}`}
+                    onClick={(event) => {
+                      if (!event.altKey) return;
+                      event.preventDefault();
+                      onUpdateBg(copy.id, copy.bg === "" ? undefined : "");
+                    }}
+                    onChange={(event) =>
+                      onUpdateBg(copy.id, normalizeColor(event.target.value, "#ffffff"))
+                    }
+                  />
                   <button
                     className="icon-btn"
                     title={t("sheet.rotate")}
@@ -1007,6 +1133,73 @@ export function SheetView({
         sheetCount={copies.length}
       />
 
+      {missing && (
+        <div className="picker-backdrop" onPointerDown={() => setMissing(null)}>
+          <div
+            className="picker failure-panel"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t("sheet.missingTitle", { n: missing.length })}
+            onPointerDown={(event) => event.stopPropagation()}
+          >
+            <header className="picker-head">
+              <div className="series-headtext">
+                <span className="field-label">
+                  {t("sheet.missingTitle", { n: missing.length })}
+                </span>
+                <p className="muted small series-note">{t("sheet.missingNote")}</p>
+              </div>
+              <button
+                className="icon-btn"
+                onClick={() => setMissing(null)}
+                aria-label={t("detail.close")}
+              >
+                ✕
+              </button>
+            </header>
+
+            <ul className="picker-list failure-list">
+              {missing.map((copy) => (
+                <li className="failure-row" key={copy.id}>
+                  <span className="failure-name" title={copy.name}>
+                    {copy.name}
+                  </span>
+                  <span
+                    className="failure-message"
+                    title={copy.filePath || copy.thumbPath}
+                  >
+                    {copy.filePath || copy.thumbPath}
+                  </span>
+                </li>
+              ))}
+            </ul>
+
+            <footer className="picker-foot">
+              <span className="muted small">
+                {t("sheet.missingCount", { n: missing.length })}
+              </span>
+              <div className="missing-actions">
+                <button className="ghost-btn" onClick={() => setMissing(null)}>
+                  {t("common.done")}
+                </button>
+                <button
+                  className="primary-btn"
+                  onClick={() => {
+                    // One click clears the sheet of what cannot be printed.
+                    const removed = missing;
+                    setMissing(null);
+                    for (const copy of removed) onRemove(copy.id);
+                    onNotify(t("sheet.missingRemoved", { n: removed.length }), "ok");
+                  }}
+                >
+                  {t("sheet.missingRemove", { n: missing.length })}
+                </button>
+              </div>
+            </footer>
+          </div>
+        </div>
+      )}
+
       {rulerOpen && (
         <RulerPanel
           value={pxPerMm}
@@ -1016,6 +1209,138 @@ export function SheetView({
             setPxPerMm(storedPxPerMm());
             setRulerOpen(false);
           }}
+        />
+      )}
+    </div>
+  );
+}
+
+/**
+ * Saved sheet layouts: paper, margins, cuts, colours and the area a copy gets.
+ * Applying one only touches the settings, so the copies already placed stay
+ * exactly where they are.
+ */
+function SheetTemplates({
+  settings,
+  onSettings,
+  onConfirm,
+  onNotify,
+}: {
+  settings: SheetSettings;
+  onSettings: (patch: Partial<SheetSettings>) => void;
+  onConfirm: (message: string) => Promise<boolean>;
+  onNotify: (text: string, kind: "ok" | "err") => void;
+}) {
+  const { t } = useI18n();
+  const [list, setList] = useState<SheetTemplate[]>([]);
+  const [open, setOpen] = useState(false);
+  const [asking, setAsking] = useState(false);
+  const [current, setCurrent] = useState<string | null>(null);
+
+  const refresh = async () => {
+    try {
+      setList(await listSheetTemplates());
+    } catch {
+      // An unreadable list only hides the saved layouts.
+    }
+  };
+
+  useEffect(() => {
+    if (open) void refresh();
+  }, [open]);
+
+  const saveAs = async (name: string) => {
+    setAsking(false);
+    try {
+      const made = await saveSheetTemplate(current, name, settings);
+      setCurrent(made.id);
+      await refresh();
+      onNotify(t("sheet.templateSaved", { name: made.name }), "ok");
+    } catch (err) {
+      onNotify(String(err), "err");
+    }
+  };
+
+  const apply = async (made: SheetTemplate) => {
+    try {
+      onSettings(await openSheetTemplate(made.id));
+      setCurrent(made.id);
+      onNotify(t("sheet.templateOpened", { name: made.name }), "ok");
+    } catch (err) {
+      onNotify(String(err), "err");
+    }
+  };
+
+  const remove = async (made: SheetTemplate) => {
+    const yes = await onConfirm(t("sheet.templateDelete", { name: made.name }));
+    if (!yes) return;
+    try {
+      await deleteSheetTemplate(made.id);
+      if (current === made.id) setCurrent(null);
+      await refresh();
+    } catch (err) {
+      onNotify(String(err), "err");
+    }
+  };
+
+  const currentName = list.find((made) => made.id === current)?.name ?? "";
+
+  return (
+    <div className="sheet-template">
+      <button className="link-btn" onClick={() => setOpen((value) => !value)}>
+        {open ? t("sheet.templateClose") : t("sheet.templateOpen")}
+      </button>
+      {open && (
+        <div className="template-body">
+          <div className="area-actions">
+            <button className="ghost-btn small-btn" onClick={() => setAsking(true)}>
+              {current
+                ? t("sheet.templateUpdate", { name: currentName })
+                : t("sheet.templateSave")}
+            </button>
+            {current && (
+              <button className="link-btn" onClick={() => setCurrent(null)}>
+                {t("sheet.templateNew")}
+              </button>
+            )}
+          </div>
+          <p className="muted small">{t("sheet.templateHint")}</p>
+          {list.length === 0 ? (
+            <p className="muted small">{t("sheet.templateNone")}</p>
+          ) : (
+            <ul className="template-list">
+              {list.map((made) => (
+                <li
+                  key={made.id}
+                  className={`template-row${made.id === current ? " is-selected" : ""}`}
+                >
+                  <button
+                    className="link-btn template-name"
+                    title={t("sheet.templateApply")}
+                    onClick={() => void apply(made)}
+                  >
+                    {made.name}
+                  </button>
+                  <button
+                    className="icon-btn"
+                    title={t("sheet.templateRemove")}
+                    onClick={() => void remove(made)}
+                  >
+                    ✕
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+      {asking && (
+        <NameDialog
+          title={t("sheet.templateName")}
+          initial={currentName}
+          submitLabel={t("sheet.templateSave")}
+          onCancel={() => setAsking(false)}
+          onSubmit={(name) => void saveAs(name)}
         />
       )}
     </div>

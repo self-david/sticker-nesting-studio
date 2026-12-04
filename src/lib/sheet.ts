@@ -1,5 +1,6 @@
 import type { Sticker } from "../types";
 import { round1 } from "./format";
+import { stickerRotation } from "./orientation";
 
 export type PaperId = "a4" | "letter" | "custom";
 export type Orientation = "portrait" | "landscape";
@@ -93,6 +94,23 @@ export interface SheetCopy {
    * falls back to the other 45° steps when that angle does not fit.
    */
   rotation: Rotation;
+  /**
+   * Own background painted under the artwork: `undefined` follows the sheet's
+   * colour, `""` means none, and a colour overrides it for this copy only.
+   */
+  bg?: string;
+}
+
+/** Turns any remembered angle into a 45° step the nester accepts. */
+function snapRotation(deg: number): Rotation {
+  if (!Number.isFinite(deg)) return 0;
+  const turns = ((Math.round(deg) % 360) + 360) % 360;
+  return (Math.round(turns / 45) * 45) % 360;
+}
+
+/** Colour painted under one copy: its own, or the sheet's default. */
+export function copyBackground(copy: SheetCopy, settings: SheetSettings): string {
+  return copy.bg === undefined ? settings.stickerBg : copy.bg;
 }
 
 export function clamp(value: number, min: number, max: number): number {
@@ -153,7 +171,9 @@ export function copyFromSticker(sticker: Sticker, areaCm2 = 0): SheetCopy {
     widthMm: sized?.widthMm ?? sticker.widthMm,
     heightMm: sized?.heightMm ?? sticker.heightMm,
     aspect,
-    rotation: 0,
+    // The angle chosen in the detail panel is where the copy starts, so a
+    // design read sideways is placed the way it was read.
+    rotation: snapRotation(stickerRotation(sticker.id)),
   };
 }
 

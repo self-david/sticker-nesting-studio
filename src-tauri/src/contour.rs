@@ -31,6 +31,97 @@ impl Shape {
     }
 }
 
+/// Longest side used to judge the shape of a sticker in the library.
+const RECT_SIDE: u32 = 300;
+/// Share of each side that is measured: the ends are left out, because a die
+/// cut usually rounds its corners a little.
+const RECT_MIDDLE: f64 = 0.7;
+/// Share of that middle stretch the band has to carry: an anti-aliased edge or
+/// a couple of noisy pixels must not drop a rectangle.
+const RECT_SOLID: f64 = 0.9;
+/// Depth of the band, as a share of the silhouette's side: three pixels at
+/// trace size, far shallower than any round shape.
+const RECT_BAND: f64 = 0.01;
+
+/// The rule that decides `rect`, in one string. It is stored next to every
+/// answer: retuning any of these numbers makes the stored answers stale and
+/// the next scan decides the artwork again, instead of trusting a threshold
+/// that the code no longer uses.
+pub fn rect_rule() -> String {
+    format!("{ALPHA_THRESHOLD}|{RECT_SIDE}|{RECT_MIDDLE}|{RECT_SOLID}|{RECT_BAND}")
+}
+
+/// True when the artwork fills its own rectangle, so the cut line has four
+/// straight sides: an opaque photo, or ink that runs to every edge. The four
+/// sides are what is measured, not the outer ring of the file: die cuts round
+/// their corners, exports carry a transparent margin, and a see-through middle
+/// is painted, not cut. A circle, an ellipse or a diamond only touches its
+/// middle, so it has no solid side and fails here.
+pub fn is_rectangular(path: &Path) -> Result<bool, String> {
+    let (rgba, w, h) = load_rgba(path, RECT_SIDE)?;
+    let (w, h) = (w as usize, h as usize);
+    if w < 3 || h < 3 {
+        return Ok(false);
+    }
+    let mask: Vec<bool> = (0..w * h)
+        .map(|i| rgba[i * 4 + 3] >= ALPHA_THRESHOLD)
+        .collect();
+    // Stray specks would move the box of a small silhouette further out.
+    let mask = drop_specks(&mask, w, h);
+    let Some((left, top, right, bottom)) = artwork_box(&mask, w, h) else {
+        return Ok(false);
+    };
+
+    let span_x = (right - left + 1) as f64;
+    let span_y = (bottom - top + 1) as f64;
+    let band = ((span_x.min(span_y) * RECT_BAND).round() as usize).max(2);
+    let end_x = ((span_x * (1.0 - RECT_MIDDLE) / 2.0).floor() as usize).max(1);
+    let end_y = ((span_y * (1.0 - RECT_MIDDLE) / 2.0).floor() as usize).max(1);
+    let (xs, xe) = (left + end_x, right - end_x);
+    let (ys, ye) = (top + end_y, bottom - end_y);
+    if xe < xs || ye < ys {
+        return Ok(false);
+    }
+
+    let solid = |x0: usize, y0: usize, x1: usize, y1: usize| -> bool {
+        let mut total = 0usize;
+        let mut inked = 0usize;
+        for y in y0..=y1.min(h - 1) {
+            for x in x0..=x1.min(w - 1) {
+                total += 1;
+                if mask[y * w + x] {
+                    inked += 1;
+                }
+            }
+        }
+        total > 0 && inked as f64 >= total as f64 * RECT_SOLID
+    };
+    Ok(solid(xs, top, xe, top + band - 1)
+        && solid(xs, bottom + 1 - band, xe, bottom)
+        && solid(left, ys, left + band - 1, ye)
+        && solid(right + 1 - band, ys, right, ye))
+}
+
+/// Tight box around the solid artwork, so the transparent margin many exports
+/// carry around the image is not taken for the edge of its shape.
+fn artwork_box(mask: &[bool], w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
+    let mut found: Option<(usize, usize, usize, usize)> = None;
+    for y in 0..h {
+        for x in 0..w {
+            if !mask[y * w + x] {
+                continue;
+            }
+            found = Some(match found {
+                None => (x, y, x, y),
+                Some((left, top, right, bottom)) => {
+                    (left.min(x), top.min(y), right.max(x), bottom.max(y))
+                }
+            });
+        }
+    }
+    found
+}
+
 /// Traces the visible silhouette of a sticker, grown outwards by `padding_mm`.
 pub fn shape_from_file(
     path: &Path,
@@ -649,6 +740,126 @@ mod tests {
         assert_eq!(shape.contours.len(), 1);
         assert_eq!(shape.contours[0].len(), 4);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opaque_artwork_has_a_rectangular_border() {
+        let dir = temp_dir("rect-opaque");
+        let path = dir.join("photo.png");
+        image::RgbaImage::from_pixel(80, 60, image::Rgba([120, 40, 200, 255]))
+            .save(&path)
+            .unwrap();
+        assert!(is_rectangular(&path).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_round_silhouette_is_not_a_rectangle() {
+        let dir = temp_dir("rect-circle");
+        let path = dir.join("circle.png");
+        circle(&path);
+        assert!(!is_rectangular(&path).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_see_through_middle_keeps_the_rectangular_border() {
+        // The cut line follows the outer edge, so a hole inside the artwork is
+        // not a reason to call the sticker something other than a rectangle.
+        let dir = temp_dir("rect-hole");
+        let path = dir.join("hole.png");
+        let mut img = image::RgbaImage::from_pixel(100, 100, image::Rgba([10, 20, 30, 255]));
+        for y in 30..70u32 {
+            for x in 30..70u32 {
+                img.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+            }
+        }
+        img.save(&path).unwrap();
+        assert!(is_rectangular(&path).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A rounded square, the way a die cut rounds its corners.
+    fn rounded(path: &Path, radius: f64) {
+        let mut img = RgbaImage::from_pixel(200, 200, Rgba([0, 0, 0, 0]));
+        let (lo, hi) = (20.0, 180.0);
+        for y in 0..200i32 {
+            for x in 0..200i32 {
+                let (fx, fy) = (x as f64, y as f64);
+                if fx < lo || fy < lo || fx > hi || fy > hi {
+                    continue;
+                }
+                let middle = (lo + radius..=hi - radius).contains(&fx)
+                    || (lo + radius..=hi - radius).contains(&fy);
+                let corner = |cx: f64, cy: f64| {
+                    (fx - cx).powi(2) + (fy - cy).powi(2) <= radius * radius
+                };
+                if middle
+                    || corner(lo + radius, lo + radius)
+                    || corner(hi - radius, lo + radius)
+                    || corner(lo + radius, hi - radius)
+                    || corner(hi - radius, hi - radius)
+                {
+                    img.put_pixel(x as u32, y as u32, Rgba([40, 90, 200, 255]));
+                }
+            }
+        }
+        img.save(path).unwrap();
+    }
+
+    #[test]
+    fn a_rounded_corner_is_still_a_rectangle() {
+        // 15 px of rounding on a 160 px side: the four sides are still
+        // straight, which is what the sticker is cut along.
+        let dir = temp_dir("rect-rounded");
+        let path = dir.join("rounded.png");
+        rounded(&path, 15.0);
+        assert!(is_rectangular(&path).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_transparent_margin_does_not_hide_the_rectangle() {
+        // Exports often carry a few transparent pixels around the artwork.
+        let dir = temp_dir("rect-margin");
+        let path = dir.join("margin.png");
+        let mut img = RgbaImage::from_pixel(120, 120, Rgba([0, 0, 0, 0]));
+        for y in 6..114u32 {
+            for x in 6..114u32 {
+                img.put_pixel(x, y, Rgba([30, 90, 210, 255]));
+            }
+        }
+        img.save(&path).unwrap();
+        assert!(is_rectangular(&path).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_diamond_shows_no_straight_side() {
+        let dir = temp_dir("rect-diamond");
+        let path = dir.join("diamond.png");
+        let mut img = RgbaImage::from_pixel(200, 200, Rgba([0, 0, 0, 0]));
+        for y in 0..200i32 {
+            for x in 0..200i32 {
+                if (x - 100).abs() + (y - 100).abs() <= 86 {
+                    img.put_pixel(x as u32, y as u32, Rgba([240, 60, 60, 255]));
+                }
+            }
+        }
+        img.save(&path).unwrap();
+        assert!(!is_rectangular(&path).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_file_is_not_a_rectangle() {
+        let dir = temp_dir("rect-empty");
+        let path = dir.join("empty.png");
+        RgbaImage::from_pixel(50, 50, Rgba([0, 0, 0, 0]))
+            .save(&path)
+            .unwrap();
+        assert!(!is_rectangular(&path).unwrap());
         let _ = fs::remove_dir_all(&dir);
     }
 

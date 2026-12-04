@@ -4,6 +4,7 @@ import { useI18n } from "../lib/i18n";
 import { TIPOS } from "../lib/tipos";
 import { assetUrl } from "../lib/api";
 import { fmtBytes, fmtDate, fmtMm, round1 } from "../lib/format";
+import { rememberStickerRotation, stickerRotation } from "../lib/orientation";
 import { Thumb } from "./Thumb";
 
 interface Props {
@@ -17,6 +18,8 @@ interface Props {
   onClassification: (id: string, serie: string, tipo: string) => Promise<void>;
   onDelete: (id: string) => void;
   onAi: (id: string) => void;
+  /** Right click on the preview: the menu about the original file. */
+  onMenu: (x: number, y: number) => void;
   aiBusy: boolean;
 }
 
@@ -30,6 +33,7 @@ export function DetailPanel({
   onClassification,
   onDelete,
   onAi,
+  onMenu,
   aiBusy,
 }: Props) {
   const { t, locale } = useI18n();
@@ -50,6 +54,23 @@ export function DetailPanel({
     setTagInput("");
     setSerieInput(sticker.serie);
   }, [sticker.id, sticker.name, sticker.widthMm, sticker.heightMm, sticker.serie]);
+
+  const [rotation, setRotation] = useState(() => stickerRotation(sticker.id));
+
+  useEffect(() => {
+    setRotation(stickerRotation(sticker.id));
+  }, [sticker.id]);
+
+  // Quarter turns read the artwork sideways: only the view turns, so the file
+  // and the cut line the nester traces never change. The angle is remembered
+  // per sticker and a new copy on the sheet starts at it.
+  const turn = (delta: number) => {
+    setRotation((prev) => {
+      const next = delta === 0 ? 0 : (((prev + delta) % 360) + 360) % 360;
+      rememberStickerRotation(sticker.id, next);
+      return next;
+    });
+  };
 
   const commitName = async () => {
     const trimmed = name.trim();
@@ -137,8 +158,46 @@ export function DetailPanel({
         </button>
       </header>
 
-      <div className="detail-preview">
-        <Thumb src={assetUrl(sticker.thumbPath)} ext={sticker.ext} alt={sticker.name} />
+      <div
+        className="detail-preview"
+        onContextMenu={(event) => {
+          event.preventDefault();
+          onMenu(event.clientX, event.clientY);
+        }}
+      >
+        <div className="detail-turn">
+          <Thumb
+            src={assetUrl(sticker.thumbPath)}
+            ext={sticker.ext}
+            alt={sticker.name}
+            turn={rotation}
+            aspect={ratio}
+            fill={1}
+          />
+        </div>
+      </div>
+      <div className="preview-actions">
+        <button
+          className="ghost-btn small-btn"
+          title={t("detail.turnLeft")}
+          aria-label={t("detail.turnLeft")}
+          onClick={() => turn(-45)}
+        >
+          ⟲
+        </button>
+        <button
+          className="ghost-btn small-btn"
+          title={t("detail.turnRight")}
+          aria-label={t("detail.turnRight")}
+          onClick={() => turn(45)}
+        >
+          ⟳
+        </button>
+        {rotation !== 0 && (
+          <button className="link-btn" onClick={() => turn(0)}>
+            {t("detail.turnReset")}
+          </button>
+        )}
       </div>
 
       <label className="field">

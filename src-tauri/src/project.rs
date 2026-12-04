@@ -76,6 +76,9 @@ pub struct SaveCopy {
     pub aspect: f64,
     #[serde(default)]
     pub rotation: f64,
+    /// Own background colour ("" = none); absent follows the sheet's default.
+    #[serde(default)]
+    pub bg: Option<String>,
 }
 
 /// Same shape in both formats, so a legacy `hoja.json` converts as-is.
@@ -95,6 +98,9 @@ struct StoredCopy {
     /// Optional preview stored next to the artwork; empty means "use file".
     #[serde(default)]
     thumb: String,
+    /// Own background colour; absent follows the sheet's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bg: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -120,6 +126,8 @@ pub struct OpenedCopy {
     pub height_mm: f64,
     pub aspect: f64,
     pub rotation: f64,
+    /// Own background colour; absent follows the sheet's default.
+    pub bg: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -276,6 +284,7 @@ fn collect_entries(
             height_mm: copy.height_mm,
             aspect: copy.aspect,
             rotation: normalize_rotation(copy.rotation),
+            bg: copy.bg,
             file,
             thumb,
         });
@@ -469,6 +478,7 @@ pub fn open(path: &Path, cache: &Path) -> Result<OpenedProject, String> {
                 1.0
             },
             rotation: normalize_rotation(copy.rotation),
+            bg: copy.bg,
         });
     }
     if !missing.is_empty() {
@@ -760,6 +770,7 @@ mod tests {
             height_mm: 20.0,
             aspect: 2.0,
             rotation: 0.0,
+            bg: None,
         }
     }
 

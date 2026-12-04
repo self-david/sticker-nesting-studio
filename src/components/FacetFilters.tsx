@@ -9,11 +9,19 @@ interface Props {
   activeSerie: string | null;
   activeTipo: string | null;
   activeTags: string[];
+  /** Only the stickers whose cut line is their own rectangle. */
+  rectOnly: boolean;
+  /** The scan is running: the count is not known yet. */
+  rectBusy: boolean;
+  /** How many stickers the scan found, or null until it has run. */
+  rectCount: number | null;
   onSelectSerie: (value: string | null) => void;
   onSelectTipo: (value: string | null) => void;
   onToggleTag: (tag: string) => void;
   onClearTags: () => void;
-  onReviewSeries: () => void;
+  onToggleRect: () => void;
+  /** Alt+click: forget the decisions and scan the whole library again. */
+  onRecalcRect: () => void;
 }
 
 export function FacetFilters({
@@ -23,11 +31,15 @@ export function FacetFilters({
   activeSerie,
   activeTipo,
   activeTags,
+  rectOnly,
+  rectBusy,
+  rectCount,
   onSelectSerie,
   onSelectTipo,
   onToggleTag,
   onClearTags,
-  onReviewSeries,
+  onToggleRect,
+  onRecalcRect,
 }: Props) {
   const { t } = useI18n();
   const [tagsOpen, setTagsOpen] = useState(false);
@@ -68,10 +80,6 @@ export function FacetFilters({
           {t("facet.clear")}
         </button>
       )}
-      <button className="link-btn" onClick={onReviewSeries}>
-        {t("series.open")}
-      </button>
-
       <label className="facet-filter">
         <span className="facet-filter-label">{t("facet.tipos")}</span>
         <select
@@ -96,6 +104,23 @@ export function FacetFilters({
           {t("facet.clear")}
         </button>
       )}
+
+      <button
+        type="button"
+        className={`facet-rect${rectOnly ? " is-on" : ""}`}
+        aria-pressed={rectOnly}
+        title={t("facet.rectHint")}
+        onClick={(event) => {
+          // Alt+click forgets the stored answers, for artwork that changed
+          // outside the app or for a retuned outline check.
+          if (event.altKey) onRecalcRect();
+          else onToggleRect();
+        }}
+        disabled={rectBusy}
+      >
+        {t("facet.rect")}
+        {rectCount !== null ? ` (${rectCount})` : rectBusy ? " …" : ""}
+      </button>
 
       <div className="facet-filter facet-tags" ref={tagsRef}>
         <button

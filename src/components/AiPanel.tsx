@@ -1,6 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import type { AiFailure, AiStatus, Sticker } from "../types";
-import { aiDescribe, aiStatus, aiTagSuggestions, mergeTags } from "../lib/api";
+import type { AiFailure, AiStatus, ImportProgress, Sticker } from "../types";
+import {
+  aiDescribe,
+  aiStatus,
+  aiTagSuggestions,
+  mergeTags,
+  onClassifyProgress,
+} from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { MergeSuggestions } from "./MergeSuggestions";
 
@@ -37,6 +43,8 @@ export function AiPanel({
   const [classifying, setClassifying] = useState(false);
   const [done, setDone] = useState(0);
   const [goal, setGoal] = useState(0);
+  /** How far the series and type pass has got, straight from the backend. */
+  const [classifyProgress, setClassifyProgress] = useState<ImportProgress | null>(null);
   const [failures, setFailures] = useState<AiFailure[]>([]);
   const [summary, setSummary] = useState<{
     updated: number;
@@ -83,9 +91,14 @@ export function AiPanel({
 
   const classify = async () => {
     setClassifying(true);
+    // The bar follows the batches the backend answers, the same way naming does.
+    setClassifyProgress({ done: 0, total: unclassified });
+    const stop = await onClassifyProgress(setClassifyProgress).catch(() => () => {});
     try {
       await onClassify();
     } finally {
+      stop();
+      setClassifyProgress(null);
       setClassifying(false);
     }
   };
@@ -230,6 +243,35 @@ export function AiPanel({
                   ? t("ai.classifyNone")
                   : t("ai.classify", { n: unclassified })}
             </button>
+            {classifying && classifyProgress && (
+              <>
+                <div
+                  className="ai-progress"
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={classifyProgress.total}
+                  aria-valuenow={classifyProgress.done}
+                >
+                  <span
+                    style={{
+                      width: `${
+                        classifyProgress.total
+                          ? Math.round(
+                              (classifyProgress.done / classifyProgress.total) * 100,
+                            )
+                          : 0
+                      }%`,
+                    }}
+                  />
+                </div>
+                <span className="muted small">
+                  {t("ai.running", {
+                    done: classifyProgress.done,
+                    n: classifyProgress.total,
+                  })}
+                </span>
+              </>
+            )}
           </section>
 
           <MergeSuggestions

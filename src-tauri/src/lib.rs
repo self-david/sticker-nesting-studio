@@ -8,6 +8,7 @@ mod optimize;
 mod pdf;
 mod project;
 mod publish;
+mod templates;
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -735,11 +736,23 @@ fn save_answer(conn: &Connection, id: &str, answer: &ai::Answer) -> Result<(), S
     .map(|_| ())
 }
 
+/// Progress of the text pass: one event per batch of stickers, so the panel can
+/// show a bar while the series and types are being filled.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClassifyProgress {
+    done: usize,
+    total: usize,
+}
+
 /// Fills the series and the type of every sticker that has not been classified
 /// yet, reading only its name and tags: the artwork is never sent again, and
 /// neither the name nor the tags are written.
 #[tauri::command]
-async fn ai_classify(state: State<'_, AppState>) -> Result<ai::Report, String> {
+async fn ai_classify(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ai::Report, String> {
     let Some((keys, _, text_model)) = ai::load(&state.root) else {
         return Err("Añade al menos una clave de Groq en «Ajustes».".to_string());
     };
@@ -759,7 +772,17 @@ async fn ai_classify(state: State<'_, AppState>) -> Result<ai::Report, String> {
     }
 
     let client = ai::client()?;
-    for chunk in queue.chunks(ai::CLASSIFY_BATCH) {
+    let total = queue.len();
+    // Announced at the start of every batch: the panel shows how far the pass
+    // has got even when a batch is answered with an error.
+    for (index, chunk) in queue.chunks(ai::CLASSIFY_BATCH).enumerate() {
+        let _ = app.emit(
+            "ai:classify-progress",
+            ClassifyProgress {
+                done: (index * ai::CLASSIFY_BATCH).min(total),
+                total,
+            },
+        );
         let inputs: Vec<ai::ClassifyInput> = chunk
             .iter()
             .map(|item| ai::ClassifyInput {
@@ -824,6 +847,8 @@ async fn ai_classify(state: State<'_, AppState>) -> Result<ai::Report, String> {
             }
         }
     }
+
+    let _ = app.emit("ai:classify-progress", ClassifyProgress { done: total, total });
 
     Ok(ai::Report {
         updated,
@@ -1189,6 +1214,86 @@ async fn sticker_contour(
     .map_err(|e| e.to_string())?
 }
 
+/// Ids of the stickers whose cut line is their own rectangle: opaque artwork,
+/// photos, or ink that runs to all four edges. The library asks once for the
+/// «rectangular border» filter, and the thumbnails keep the answer quick.
+#[tauri::command]
+async fn rectangular_stickers(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    // Already decided rows are only read; the rest are the artwork that
+    // arrived (or was replaced) after the last scan.
+    let (known, pending) = {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        (
+            db::rectangular(&conn)?,
+            db::rect_pending(&conn, &state.root)?,
+        )
+    };
+
+    let decided: Vec<(String, Option<bool>)> = if pending.is_empty() {
+        Vec::new()
+    } else {
+        tauri::async_runtime::spawn_blocking(move || {
+            let threads = std::thread::available_parallelism()
+                .map(|count| count.get())
+                .unwrap_or(4)
+                .min(8)
+                .min(pending.len().max(1));
+            let chunk = pending.len().div_ceil(threads);
+            let mut decided: Vec<(String, Option<bool>)> = Vec::new();
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = pending
+                    .chunks(chunk)
+                    .map(|part| {
+                        scope.spawn(move || {
+                            part.iter()
+                                .map(|(id, path)| {
+                                    // A file that cannot be read stays open
+                                    // for the next scan instead of being
+                                    // remembered as «not a rectangle».
+                                    (id.clone(), contour::is_rectangular(Path::new(path)).ok())
+                                })
+                                .collect::<Vec<(String, Option<bool>)>>()
+                        })
+                    })
+                    .collect();
+                for handle in handles {
+                    if let Ok(part) = handle.join() {
+                        decided.extend(part);
+                    }
+                }
+            });
+            decided
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    };
+
+    let mut ids = known;
+    if !decided.is_empty() {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        db::set_rect(&conn, &decided)?;
+        ids.extend(decided.into_iter().filter_map(|(id, rect)| {
+            if rect == Some(true) {
+                Some(id)
+            } else {
+                None
+            }
+        }));
+    }
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
+/// Forgets every «rectangular border» decision, for artwork that changed
+/// outside the app or for a retuned outline check. The next scan decides the
+/// whole library again.
+#[tauri::command]
+async fn reset_rectangular(state: State<'_, AppState>) -> Result<usize, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    db::reset_rect(&conn)
+}
+
 /// Fits the whole sheet with each sticker's real silhouette. Tracing and
 /// placing are heavy, so both run off the UI thread.
 #[tauri::command]
@@ -1205,6 +1310,12 @@ async fn nest_sheet(
 #[serde(rename_all = "camelCase")]
 struct PdfExportItem {
     path: String,
+    /// The sticker's name, so a missing file is reported by name.
+    #[serde(default)]
+    name: String,
+    /// Background of this copy: absent follows the sheet, "" means none.
+    #[serde(default)]
+    bg: Option<String>,
     x_mm: f64,
     y_mm: f64,
     rotation: f64,
@@ -1239,7 +1350,66 @@ async fn export_sheet_pdf(
         return Err("No hay copias colocadas para exportar".into());
     }
 
-    let specs: Vec<pdf::PageSpec> = pages
+    let specs = sheet_specs(pages);
+    let outline = sheet_outline(
+        cut_lines,
+        outline_width_mm,
+        outline_padding_mm,
+        outline_color,
+        sticker_bg,
+    );
+    // Encoding pages at 300 dpi takes seconds on a full sheet: keep it off the
+    // UI thread, as the import and the nesting already do.
+    let dest = PathBuf::from(&path);
+    tauri::async_runtime::spawn_blocking(move || {
+        pdf::export(&dest, &specs, outline.as_ref())?;
+        Ok(dest.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The same sheet as an editable SVG, one file per page. The layout, the cut
+/// lines and the sticker background are the ones the PDF gets.
+#[tauri::command]
+async fn export_sheet_svg(
+    path: String,
+    pages: Vec<PdfExportPage>,
+    cut_lines: bool,
+    outline_width_mm: f64,
+    outline_padding_mm: f64,
+    outline_color: Option<String>,
+    sticker_bg: Option<String>,
+) -> Result<String, String> {
+    if path.trim().is_empty() {
+        return Err("Falta la ruta de destino del SVG".into());
+    }
+    if pages.is_empty() {
+        return Err("No hay copias colocadas para exportar".into());
+    }
+
+    let specs = sheet_specs(pages);
+    let outline = sheet_outline(
+        cut_lines,
+        outline_width_mm,
+        outline_padding_mm,
+        outline_color,
+        sticker_bg,
+    );
+    let dest = PathBuf::from(&path);
+    tauri::async_runtime::spawn_blocking(move || {
+        let written = pdf::export_svg(&dest, &specs, outline.as_ref())?;
+        Ok(written
+            .first()
+            .map(|path| path.to_string_lossy().to_string())
+            .unwrap_or_default())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn sheet_specs(pages: Vec<PdfExportPage>) -> Vec<pdf::PageSpec> {
+    pages
         .into_iter()
         .map(|page| pdf::PageSpec {
             width_mm: page.width_mm,
@@ -1249,6 +1419,8 @@ async fn export_sheet_pdf(
                 .into_iter()
                 .map(|item| pdf::Item {
                     path: PathBuf::from(item.path),
+                    name: item.name,
+                    bg: item.bg.map(|raw| pdf::color_from_hex(&raw)),
                     x_mm: item.x_mm,
                     y_mm: item.y_mm,
                     rotation: item.rotation,
@@ -1259,25 +1431,57 @@ async fn export_sheet_pdf(
                 })
                 .collect(),
         })
-        .collect();
+        .collect()
+}
 
-    let outline = cut_lines.then(|| pdf::Outline {
-        width_mm: outline_width_mm.clamp(0.05, 5.0),
-        padding_mm: outline_padding_mm.clamp(0.0, 30.0),
+/// Which artwork files of a sheet are no longer on disk. The sheet stores the
+/// path each sticker had when it was saved: compressing the images (PNG to
+/// WebP), deleting a sticker or moving the library leaves those paths pointing
+/// nowhere, so the export asks first and names them instead of failing.
+#[tauri::command]
+fn check_sheet_artwork(paths: Vec<String>) -> Vec<String> {
+    paths
+        .into_iter()
+        .filter(|path| !Path::new(path).is_file())
+        .collect()
+}
+
+fn sheet_outline(
+    cut_lines: bool,
+    width_mm: f64,
+    padding_mm: f64,
+    color: Option<String>,
+    sticker_bg: Option<String>,
+) -> Option<pdf::Outline> {
+    cut_lines.then(|| pdf::Outline {
+        width_mm: width_mm.clamp(0.05, 5.0),
+        padding_mm: padding_mm.clamp(0.0, 30.0),
         // Black is the default the sheet ships with; an unreadable value
         // falls back to it instead of dropping the border.
-        color: outline_color
+        color: color
             .as_deref()
             .and_then(pdf::color_from_hex)
             .unwrap_or([0.0, 0.0, 0.0]),
         fill: sticker_bg.as_deref().and_then(pdf::color_from_hex),
-    });
-    // Encoding pages at 300 dpi takes seconds on a full sheet: keep it off the
-    // UI thread, as the import and the nesting already do.
-    let dest = PathBuf::from(&path);
+    })
+}
+
+/// Copies a sticker's original file where the user asked for it, so a right click
+/// hands over the print-quality artwork and never the small preview.
+#[tauri::command]
+async fn save_artwork(source: String, destination: String) -> Result<String, String> {
+    if source.trim().is_empty() || destination.trim().is_empty() {
+        return Err("Faltan el sticker o la ruta de destino".into());
+    }
+    let from = PathBuf::from(&source);
+    let to = PathBuf::from(&destination);
     tauri::async_runtime::spawn_blocking(move || {
-        pdf::export(&dest, &specs, outline.as_ref())?;
-        Ok(dest.to_string_lossy().to_string())
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("No se pudo preparar el destino: {e}"))?;
+        }
+        fs::copy(&from, &to).map_err(|e| format!("No se pudo guardar el sticker: {e}"))?;
+        Ok(to.to_string_lossy().to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1359,6 +1563,38 @@ fn rename_saved_sheet(
 fn delete_saved_sheet(state: State<'_, AppState>, id: String) -> Result<usize, String> {
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
     db::delete_sheet(&conn, &id)
+}
+
+/// The sheet settings saved under a name, so a tuned layout is reused instead
+/// of typing paper, margins, colours and area again for every new sheet.
+#[tauri::command]
+fn list_sheet_templates(state: State<'_, AppState>) -> Result<Vec<templates::TemplateInfo>, String> {
+    templates::list(&state.root)
+}
+
+/// Saves the settings of the sheet under a name; an existing id is overwritten
+/// and keeps that name.
+#[tauri::command]
+fn save_sheet_template(
+    state: State<'_, AppState>,
+    id: Option<String>,
+    name: String,
+    settings: String,
+) -> Result<templates::TemplateInfo, String> {
+    let parsed: serde_json::Value = serde_json::from_str(&settings)
+        .map_err(|e| format!("No se pudieron leer los ajustes de la hoja: {e}"))?;
+    templates::save(&state.root, id.as_deref(), &name, parsed)
+}
+
+#[tauri::command]
+fn open_sheet_template(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    let settings = templates::open(&state.root, &id)?;
+    serde_json::to_string(&settings).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_sheet_template(state: State<'_, AppState>, id: String) -> Result<usize, String> {
+    templates::delete(&state.root, &id)
 }
 
 /// Settings of the static site published on Cloudflare Pages: the form the
@@ -1471,6 +1707,72 @@ fn reveal_library(state: State<'_, AppState>) -> Result<(), String> {
         let _ = &state;
     }
     Ok(())
+}
+
+/// Shows one sticker's file in Explorer with that file already picked, so the
+/// original a right click points at is easy to find among the whole library.
+#[tauri::command]
+fn reveal_artwork(path: String) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("Falta el archivo del sticker".into());
+    }
+    let path = PathBuf::from(&path);
+    if !path.exists() {
+        return Err("Ese archivo ya no está en la biblioteca".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // `/select,` opens the folder with that file highlighted.
+        std::process::Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let folder = path.parent().unwrap_or(Path::new("."));
+        std::process::Command::new("xdg-open")
+            .arg(folder)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Puts the sticker's own artwork on the clipboard as an image, at the size it
+/// is printed, so it can be pasted into any editor instead of the preview.
+#[tauri::command]
+async fn copy_artwork(path: String) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("Falta el archivo del sticker".into());
+    }
+    let path = PathBuf::from(&path);
+    if !path.exists() {
+        return Err("Ese archivo ya no está en la biblioteca".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let (width, height, bytes) = pdf::clipboard_rgba(&path)?;
+        let mut clipboard = arboard::Clipboard::new()
+            .map_err(|e| format!("No se pudo abrir el portapapeles: {e}"))?;
+        clipboard
+            .set_image(arboard::ImageData {
+                width,
+                height,
+                bytes: bytes.into(),
+            })
+            .map_err(|e| format!("No se pudo copiar el sticker: {e}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
@@ -1642,8 +1944,13 @@ pub fn run() {
             recalc_dpi,
             optimize_library,
             sticker_contour,
+            rectangular_stickers,
+            reset_rectangular,
             nest_sheet,
             export_sheet_pdf,
+            export_sheet_svg,
+            check_sheet_artwork,
+            save_artwork,
             save_sheet_project,
             open_sheet_project,
             list_saved_sheets,
@@ -1651,6 +1958,10 @@ pub fn run() {
             open_saved_sheet,
             rename_saved_sheet,
             delete_saved_sheet,
+            list_sheet_templates,
+            save_sheet_template,
+            open_sheet_template,
+            delete_sheet_template,
             publish_status,
             publish_save,
             publish_open_cloudflare,
@@ -1660,7 +1971,9 @@ pub fn run() {
             publish_preview,
             publish_domain,
             publish_order_link,
-            reveal_library
+            reveal_library,
+            reveal_artwork,
+            copy_artwork
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar Sticker Nesting Studio");

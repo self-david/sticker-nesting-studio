@@ -22,6 +22,8 @@ interface Props {
   archiveBusy: boolean;
   aiPending: number;
   onOpenAi: () => void;
+  /** The series merge panel, kept in this bar so it is easy to find. */
+  onOpenMerge: () => void;
 }
 
 export function Sidebar({
@@ -40,6 +42,7 @@ export function Sidebar({
   archiveBusy,
   aiPending,
   onOpenAi,
+  onOpenMerge,
 }: Props) {
   const { t, lang, setLang } = useI18n();
 
@@ -79,6 +82,10 @@ export function Sidebar({
           <span className="nav-dot" />
           {t("nav.ai")}
           {aiPending > 0 && <span className="nav-count">{aiPending}</span>}
+        </button>
+        <button className="nav-item" onClick={onOpenMerge}>
+          <span className="nav-dot" />
+          {t("nav.merge")}
         </button>
         <button
           className={`nav-item${view === "config" ? " is-active" : ""}`}

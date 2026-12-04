@@ -25,6 +25,8 @@ export interface ProjectCopyInput {
   heightMm: number;
   aspect: number;
   rotation: number;
+  /** Own background colour; absent follows the sheet's default. */
+  bg?: string;
 }
 
 export function projectCopies(copies: SheetCopy[]): ProjectCopyInput[] {
@@ -39,6 +41,7 @@ export function projectCopies(copies: SheetCopy[]): ProjectCopyInput[] {
     heightMm: copy.heightMm,
     aspect: copy.aspect,
     rotation: copy.rotation,
+    bg: copy.bg,
   }));
 }
 
@@ -57,6 +60,7 @@ export interface LoadedProjectPayload {
     heightMm: number;
     aspect: number;
     rotation: number;
+    bg?: string;
   }[];
 }
 
@@ -105,6 +109,12 @@ export function hydrateProject(payload: LoadedProjectPayload): LoadedProject {
     const heightMm = clamp(Number(copy.heightMm), MIN_SIZE_MM, MAX_SIZE_MM);
     const id = copy.id && !seen.has(copy.id) ? copy.id : `p${copies.length}-${copy.id || "copy"}`;
     seen.add(id);
+    const bg =
+      typeof copy.bg === "string"
+        ? copy.bg === ""
+          ? ""
+          : normalizeColor(copy.bg, "")
+        : undefined;
     copies.push({
       id,
       stickerId: copy.stickerId || "",
@@ -117,6 +127,8 @@ export function hydrateProject(payload: LoadedProjectPayload): LoadedProject {
       aspect:
         Number.isFinite(copy.aspect) && copy.aspect > 0 ? copy.aspect : widthMm / heightMm,
       rotation: normalizeAngle(copy.rotation),
+      // A cleared background stays cleared: `""` is not the same as absent.
+      bg: bg === "" ? "" : bg || undefined,
     });
   }
 

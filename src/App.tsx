@@ -26,7 +26,9 @@ import {
   onOptimizeProgress,
   libraryInfo,
   optimizeLibraryImages,
+  rectangularStickers,
   recalcDpi,
+  resetRectangular,
   listSeries,
   listStickers,
   listTags,
@@ -36,7 +38,11 @@ import {
   listSavedSheets,
   openSavedSheet,
   openSheetProject,
+  pickArtworkPath,
+  copyArtwork,
   renameSavedSheet,
+  revealArtwork,
+  saveStickerOriginal,
   saveSavedSheet,
   type SavedSheet,
   pickImages,
@@ -86,6 +92,8 @@ import { AiPanel } from "./components/AiPanel";
 import { SeriesPanel } from "./components/SeriesPanel";
 import { LibraryArchivePanel } from "./components/LibraryArchivePanel";
 import { BulkClassification } from "./components/BulkClassification";
+import { FailurePanel } from "./components/FailurePanel";
+import { ContextMenu } from "./components/ContextMenu";
 
 interface Toast {
   kind: "ok" | "err";
@@ -113,6 +121,11 @@ export default function App() {
   const [tipos, setTipos] = useState<FacetCount[]>([]);
   const [activeSerie, setActiveSerie] = useState<string | null>(null);
   const [activeTipo, setActiveTipo] = useState<string | null>(null);
+  // The «rectangular border» filter: the ids are scanned once and kept until
+  // the library changes, so turning the filter on again is instant.
+  const [rectOnly, setRectOnly] = useState(false);
+  const [rectIds, setRectIds] = useState<Set<string> | null>(null);
+  const [rectBusy, setRectBusy] = useState(false);
   const [groupBy, setGroupBy] = useState<GroupBy | "none">("none");
   // Group headers the user folded away; another grouping starts unfolded.
   const [collapsedGroups, setCollapsedGroups] = useState<string[]>([]);
@@ -151,6 +164,18 @@ export default function App() {
     total: number;
     conflicts: ArchiveConflict[];
   } | null>(null);
+  // Files a pass could not read: the list opens when the pass ends, so the
+  // user can fix or drop exactly those instead of guessing which ones they are.
+  const [failuresView, setFailuresView] = useState<{
+    title: string;
+    failures: { name: string; message: string }[];
+  } | null>(null);
+  // The small menu a right click on a sticker opens, at the click point.
+  const [menu, setMenu] = useState<{
+    x: number;
+    y: number;
+    file: { filePath: string; name: string; ext: string };
+  } | null>(null);
   const [aiPending, setAiPending] = useState<Sticker[]>([]);
   const [aiBusyId, setAiBusyId] = useState<string | null>(null);
   const anchorRef = useRef<string | null>(null);
@@ -159,10 +184,16 @@ export default function App() {
 
   // The library sits in memory: typing filters it without another SQLite trip.
   const parsed = useMemo(() => parseQuery(query), [query]);
-  const stickers = useMemo(
-    () => filterStickers(all, parsed, { tags: activeTags, serie: activeSerie, tipo: activeTipo }),
-    [all, parsed, activeTags, activeSerie, activeTipo],
-  );
+  const stickers = useMemo(() => {
+    const found = filterStickers(all, parsed, {
+      tags: activeTags,
+      serie: activeSerie,
+      tipo: activeTipo,
+    });
+    return rectOnly && rectIds
+      ? found.filter((sticker) => rectIds.has(sticker.id))
+      : found;
+  }, [all, parsed, activeTags, activeSerie, activeTipo, rectOnly, rectIds]);
   // Grouping reorders what is painted, so shift-click walks the visual order.
   const groups = useMemo(() => {
     if (groupBy === "none") {
@@ -220,6 +251,62 @@ export default function App() {
     void reload();
   }, [reload]);
 
+  // One pass over the thumbnails, behind the «rectangular border» filter.
+  // A library change can ask for another pass while one still runs, and the
+  // older answer must never win: only the newest request is applied.
+  const rectSeq = useRef(0);
+  const scanRect = useCallback(async () => {
+    if (!isTauri) return;
+    const seq = ++rectSeq.current;
+    setRectBusy(true);
+    try {
+      const ids = new Set(await rectangularStickers());
+      if (seq === rectSeq.current) setRectIds(ids);
+    } catch (err) {
+      if (seq !== rectSeq.current) return;
+      setRectIds(null);
+      setRectOnly(false);
+      setToast({ kind: "err", text: String(err) });
+    } finally {
+      if (seq === rectSeq.current) setRectBusy(false);
+    }
+  }, []);
+
+  // Another import, deletion or replacement asks again, but the command only
+  // decides the artwork that arrived since the last scan: the answer in hand
+  // is kept while it runs, instead of showing the whole library again.
+  const rectOn = useRef(rectOnly);
+  rectOn.current = rectOnly;
+  useEffect(() => {
+    if (rectOn.current) void scanRect();
+  }, [all, scanRect]);
+
+  const toggleRectOnly = useCallback(async () => {
+    if (rectOnly) {
+      setRectOnly(false);
+      return;
+    }
+    setRectOnly(true);
+    if (rectIds || rectBusy) return;
+    await scanRect();
+  }, [rectOnly, rectIds, rectBusy, scanRect]);
+
+  // Alt+click on the filter: forgets what the scan decided, for artwork that
+  // changed outside the app or for a retuned outline check, and decides the
+  // whole library again.
+  const recalcRect = useCallback(async () => {
+    if (!isTauri) return;
+    try {
+      await resetRectangular();
+    } catch (err) {
+      setToast({ kind: "err", text: String(err) });
+      return;
+    }
+    setRectIds(null);
+    setRectOnly(true);
+    await scanRect();
+  }, [scanRect]);
+
   // Asked once per launch: a newer release is announced, and installed from
   // Settings, never behind the user's back.
   useEffect(() => {
@@ -271,7 +358,12 @@ export default function App() {
       const report = await recalcDpi();
       await reload();
       if (report.failures.length > 0) {
-        setToast({ kind: "err", text: t("library.recalcFailed", { n: report.failures.length }) });
+        // The list opens right away: a count alone does not say which files
+        // have to be fixed or dropped.
+        setFailuresView({
+          title: t("library.recalcFailed", { n: report.failures.length }),
+          failures: report.failures,
+        });
         return;
       }
       const fixed = report.updated + report.keptSize;
@@ -302,7 +394,10 @@ export default function App() {
       const report = await optimizeLibraryImages();
       await reload();
       if (report.failures.length > 0) {
-        setToast({ kind: "err", text: t("library.optimizeFailed", { n: report.failures.length }) });
+        setFailuresView({
+          title: t("library.optimizeFailed", { n: report.failures.length }),
+          failures: report.failures,
+        });
         return;
       }
       const saved = fmtBytes(Math.max(0, report.bytesBefore - report.bytesAfter));
@@ -505,6 +600,52 @@ export default function App() {
     },
     [reload, t],
   );
+
+  // A right click hands over the sticker's own file: the preview is not what
+  // gets printed, so it is never the file this saves.
+  const saveOriginalArtwork = useCallback(
+    async (file: { filePath: string; name: string; ext: string }) => {
+      if (!isTauri || !file.filePath) return;
+      try {
+        const destination = await pickArtworkPath(file.name, file.ext);
+        if (!destination) return;
+        const saved = await saveStickerOriginal(file.filePath, destination);
+        setToast({ kind: "ok", text: t("detail.saved", { path: saved }) });
+      } catch (err) {
+        setToast({ kind: "err", text: String(err) });
+      }
+    },
+    [t],
+  );
+
+  // One menu per right click, about that sticker only. A sticker whose file
+  // is gone still shows nothing: there is no artwork to hand over.
+  const openStickerMenu = useCallback(
+    (file: { filePath: string; name: string; ext: string }, x: number, y: number) => {
+      if (!isTauri || !file.filePath) return;
+      setMenu({ x, y, file });
+    },
+    [],
+  );
+
+  const copyOriginalArtwork = useCallback(async (file: { filePath: string }) => {
+    if (!isTauri || !file.filePath) return;
+    try {
+      await copyArtwork(file.filePath);
+      setToast({ kind: "ok", text: t("menu.copied") });
+    } catch (err) {
+      setToast({ kind: "err", text: String(err) });
+    }
+  }, [t]);
+
+  const revealOriginalArtwork = useCallback(async (file: { filePath: string }) => {
+    if (!isTauri || !file.filePath) return;
+    try {
+      await revealArtwork(file.filePath);
+    } catch (err) {
+      setToast({ kind: "err", text: String(err) });
+    }
+  }, []);
 
   const patchClassification = useCallback(
     async (id: string, serie: string, tipo: string) => {
@@ -773,6 +914,19 @@ export default function App() {
     setSheetCopies((prev) => prev.filter((c) => c.id !== id));
   }, []);
 
+  // A cleared background stays cleared, so it has to reach the PDF too.
+  const updateCopyBg = useCallback((id: string, bg: string | undefined) => {
+    setSheetCopies((prev) =>
+      prev.map((copy) => (copy.id === id ? { ...copy, bg } : copy)),
+    );
+  }, []);
+
+  // Paints the sheet's background under every copy already placed.
+  const applyBgToCopies = useCallback(() => {
+    const bg = sheetSettings.stickerBg;
+    setSheetCopies((prev) => prev.map((copy) => ({ ...copy, bg })));
+  }, [sheetSettings.stickerBg]);
+
   // Saving keeps the sheet editable: one .sns file with the artwork and the
   // layout, no PDF.
   const saveProject = useCallback(async () => {
@@ -807,18 +961,33 @@ export default function App() {
     void refreshSheets();
   }, [refreshSheets]);
 
-  // The sheet keeps the names it was saved with; show today's library names
-  // instead, so a copy list never reads like «path8424».
-  const withLibraryNames = useCallback(async (copies: SheetCopy[]) => {
+  // The library owns the artwork. The sheet stores the name and the path each
+  // copy had when it was saved, so a compression pass (PNG to WebP) or a rename
+  // would leave an old sheet pointing at a file that is no longer there: the
+  // sticker id in the copy finds the current file, and old sheets keep working.
+  const withLibraryArtwork = useCallback(async (copies: SheetCopy[]) => {
     try {
       const all = await listStickers("", [], "recent");
-      const names = new Map(all.map((s) => [s.id, s.name]));
+      const known = new Map(all.map((s) => [s.id, s]));
       return copies.map((copy) => {
-        const name = names.get(copy.stickerId);
-        return name && name !== copy.name ? { ...copy, name } : copy;
+        const sticker = known.get(copy.stickerId);
+        if (!sticker) return copy;
+        const name = sticker.name || copy.name;
+        const filePath = sticker.filePath || copy.filePath;
+        const thumbPath = sticker.thumbPath || copy.thumbPath;
+        const ext = sticker.ext || copy.ext;
+        if (
+          name === copy.name &&
+          filePath === copy.filePath &&
+          thumbPath === copy.thumbPath &&
+          ext === copy.ext
+        ) {
+          return copy;
+        }
+        return { ...copy, name, filePath, thumbPath, ext };
       });
     } catch {
-      // The library is not ready; the saved names are still usable.
+      // The library is not ready; the saved names and paths are still usable.
       return copies;
     }
   }, []);
@@ -829,7 +998,7 @@ export default function App() {
     async (path: string, announce: boolean) => {
       if (sheetCopies.length > 0 && !(await confirmAction(t("sheet.openConfirm")))) return;
       const project = await openSheetProject(path);
-      const copies = await withLibraryNames(project.copies);
+      const copies = await withLibraryArtwork(project.copies);
       setSheetId(null);
       setSheetName("");
       setAreaUndo(null);
@@ -845,7 +1014,7 @@ export default function App() {
           : t("sheet.loaded", { n: project.copies.length }),
       });
     },
-    [sheetCopies.length, t, withLibraryNames],
+    [sheetCopies.length, t, withLibraryArtwork],
   );
 
   // Saves into the library database: nothing leaves the app and the sheet is
@@ -890,7 +1059,7 @@ export default function App() {
       setSheetsBusy(true);
       try {
         const project = await openSavedSheet(sheet.id);
-        const copies = await withLibraryNames(project.copies);
+        const copies = await withLibraryArtwork(project.copies);
         setAreaUndo(null);
         setSheetCopies(copies);
         setSheetSettings(project.settings);
@@ -909,7 +1078,7 @@ export default function App() {
         setSheetsBusy(false);
       }
     },
-    [sheetCopies.length, t, withLibraryNames],
+    [sheetCopies.length, t, withLibraryArtwork],
   );
 
   // Renaming touches the name only: the layout inside keeps its place.
@@ -1019,7 +1188,7 @@ export default function App() {
           if (!sheet) throw new Error("La hoja ya no está guardada");
           setSavedSheets(sheets);
           setAreaUndo(null);
-          setSheetCopies(await withLibraryNames(project.copies));
+          setSheetCopies(await withLibraryArtwork(project.copies));
           setSheetSettings(project.settings);
           setSheetId(sheet.id);
           setSheetName(sheet.name);
@@ -1040,7 +1209,7 @@ export default function App() {
         setToast({ kind: "err", text: t("sheet.restoreFailed", { path }) });
       }
     })();
-  }, [loadProject, t, withLibraryNames]);
+  }, [loadProject, t, withLibraryArtwork]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -1057,8 +1226,15 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [ask, selection, removeSelection, view]);
 
+  // Until the scan answers there is nothing to filter by yet: the list shows
+  // the whole library, so the count must not claim it is a result set.
+  const rectFiltering = rectOnly && rectIds !== null;
   const filtering =
-    parsed.active || activeTags.length > 0 || activeSerie !== null || activeTipo !== null;
+    parsed.active ||
+    activeTags.length > 0 ||
+    activeSerie !== null ||
+    activeTipo !== null ||
+    rectFiltering;
   const countLabel = filtering
     ? t("library.countFiltered", { n: stickers.length, total: info?.count ?? 0 })
     : info && info.count === 1
@@ -1083,6 +1259,7 @@ export default function App() {
         archiveBusy={archiveBusy}
         aiPending={aiPending.length}
         onOpenAi={() => setAiOpen(true)}
+        onOpenMerge={() => setSeriesOpen(true)}
       />
 
       <main className="main">
@@ -1094,6 +1271,8 @@ export default function App() {
             onAddSticker={addStickerCopies}
             onGoLibrary={() => setView("library")}
             onUpdateCopy={updateCopy}
+            onUpdateBg={updateCopyBg}
+            onApplyBg={applyBgToCopies}
             onDuplicate={duplicateCopy}
             onRotate={spinCopy}
             onApplyArea={applyAreaToCopies}
@@ -1110,6 +1289,13 @@ export default function App() {
             onOpenProject={() => void openProject("file")}
             onOpenProjectFolder={() => void openProject("folder")}
             onRemove={removeCopy}
+            onMenu={(copy, x, y) =>
+              openStickerMenu(
+                { filePath: copy.filePath, name: copy.name, ext: copy.ext },
+                x,
+                y,
+              )
+            }
             onClear={() => setSheetCopies([])}
             onNotify={(text, kind) => setToast({ kind, text })}
           />
@@ -1146,11 +1332,15 @@ export default function App() {
                     activeSerie={activeSerie}
                     activeTipo={activeTipo}
                     activeTags={activeTags}
+                    rectOnly={rectOnly}
+                    rectBusy={rectBusy}
+                    rectCount={rectIds ? rectIds.size : null}
                     onSelectSerie={setActiveSerie}
                     onSelectTipo={setActiveTipo}
                     onToggleTag={toggleTag}
                     onClearTags={() => setActiveTags([])}
-                    onReviewSeries={() => setSeriesOpen(true)}
+                    onToggleRect={() => void toggleRectOnly()}
+                    onRecalcRect={() => void recalcRect()}
                   />
                 )}
                 <span className="count-label">{countLabel}</span>
@@ -1256,6 +1446,7 @@ export default function App() {
                 onSelect={handleSelect}
                 onAdd={(sticker) => addStickerCopies(sticker, 1)}
                 onToggleGroup={toggleGroup}
+                onMenu={(sticker, x, y) => openStickerMenu(sticker, x, y)}
               />
             )}
           </>
@@ -1280,6 +1471,18 @@ export default function App() {
           onDelete={(id) => void removeSelection(selection.length ? selection : [id])}
           onAi={(id) => void describeOne(id)}
           aiBusy={aiBusyId === detailSticker.id}
+          onMenu={(x, y) => openStickerMenu(detailSticker, x, y)}
+        />
+      )}
+
+      {menu && (
+        <ContextMenu
+          x={menu.x}
+          y={menu.y}
+          onCopy={() => void copyOriginalArtwork(menu.file)}
+          onSave={() => void saveOriginalArtwork(menu.file)}
+          onReveal={() => void revealOriginalArtwork(menu.file)}
+          onClose={() => setMenu(null)}
         />
       )}
 
@@ -1314,6 +1517,14 @@ export default function App() {
           busy={merging}
           onClose={() => setSeriesOpen(false)}
           onMerge={mergeInto}
+        />
+      )}
+
+      {failuresView && (
+        <FailurePanel
+          title={failuresView.title}
+          failures={failuresView.failures}
+          onClose={() => setFailuresView(null)}
         />
       )}
 

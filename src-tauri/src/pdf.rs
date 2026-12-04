@@ -1,4 +1,6 @@
 use crate::contour;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use std::collections::{HashMap, HashSet};
@@ -12,6 +14,11 @@ const MAX_RASTER_PX: u32 = 4000;
 
 pub struct Item {
     pub path: PathBuf,
+    /// The sticker's name, so a missing file is named, not just its path.
+    pub name: String,
+    /// Fill painted under this copy: `None` follows the sheet's colour, and
+    /// `Some(None)` means it was cleared, so nothing is painted.
+    pub bg: Option<Option<Rgb>>,
     /// Top-left of the footprint on the page, the cut line included.
     pub x_mm: f64,
     /// Distance from the top edge of the page.
@@ -132,6 +139,83 @@ fn item_transform(item: &Item, page_h_mm: f64) -> (f64, f64, f64, f64) {
 
 fn key_of(path: &Path) -> String {
     path.to_string_lossy().to_lowercase()
+}
+
+/// The sticker a file belongs to, for a message the user can act on: the name
+/// when the sheet has one, and the file name otherwise.
+fn label_of(labels: &HashMap<String, String>, key: &str) -> String {
+    if let Some(name) = labels.get(key) {
+        if !name.trim().is_empty() {
+            return name.clone();
+        }
+    }
+    key.rsplit(['/', '\\']).next().unwrap_or(key).to_string()
+}
+
+/// Colour painted under one copy: its own when it has one, else the sheet's.
+fn item_bg(item: &Item, outline: Option<&Outline>) -> Option<Rgb> {
+    match item.bg {
+        // The copy follows the sheet's default.
+        None => outline.and_then(|outline| outline.fill),
+        // The copy was cleared: the sheet's colour must not come back.
+        Some(fill) => fill,
+    }
+}
+
+/// Traces the silhouette of one copy once, and returns the key it is kept
+/// under. `None` when the copy has no artwork to trace.
+fn trace_shape(
+    sources: &HashMap<String, Source>,
+    shapes: &mut HashMap<String, contour::Shape>,
+    outline: &Outline,
+    item: &Item,
+) -> Option<String> {
+    if !item.has_art() {
+        return None;
+    }
+    let source = sources.get(&key_of(&item.path))?;
+    let (w_mm, h_mm) = fit_inside(item.art_w_mm, item.art_h_mm, source.aspect);
+    let key = format!(
+        "{}|{w_mm:.3}x{h_mm:.3}|{:.2}",
+        key_of(&item.path),
+        outline.padding_mm
+    );
+    shapes.entry(key.clone()).or_insert_with(|| {
+        contour::shape_from_file(&item.path, w_mm, h_mm, outline.padding_mm)
+            .unwrap_or_else(|_| contour::Shape::rectangle())
+    });
+    Some(key)
+}
+
+/// Emits one copy's silhouette in page points, turned with the copy.
+fn emit_shape(
+    content: &mut String,
+    shape: &contour::Shape,
+    item: &Item,
+    art_w_mm: f64,
+    art_h_mm: f64,
+    page_h_mm: f64,
+) {
+    let (cx, cy, cos, sin) = item_transform(item, page_h_mm);
+    let art_w = mm_to_pt(art_w_mm);
+    let art_h = mm_to_pt(art_h_mm);
+    for polygon in &shape.contours {
+        if polygon.len() < 2 {
+            continue;
+        }
+        for (i, (nx, ny)) in polygon.iter().enumerate() {
+            // Artwork-local point, y up, relative to the art centre.
+            let lx = nx * art_w - art_w / 2.0;
+            let ly = art_h / 2.0 - ny * art_h;
+            let px = cx + cos * lx + sin * ly;
+            let py = cy - sin * lx + cos * ly;
+            content.push_str(&format!(
+                "{px:.4} {py:.4} {}\n",
+                if i == 0 { "m" } else { "l" }
+            ));
+        }
+        content.push_str("h\n");
+    }
 }
 
 /// Fits an image of the given aspect ratio inside a box, keeping it centred.
@@ -355,6 +439,352 @@ fn stream_object(data: &[u8]) -> Vec<u8> {
     body
 }
 
+fn xml_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn hex_of(color: Rgb) -> String {
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        (color[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+        (color[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+        (color[2] * 255.0).round().clamp(0.0, 255.0) as u8
+    )
+}
+
+/// Same artwork as `load_raster`, but as PNG bytes that keep the transparent
+/// parts: the SVG must show the sticker's own background through them.
+fn embed_png(path: &Path, width_mm: f64, height_mm: f64) -> Result<Vec<u8>, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let img = if ext == "svg" {
+        let (w, h, rgb) = render_svg(path, width_mm, height_mm)?;
+        let mut rgba = Vec::with_capacity(rgb.len() / 3 * 4);
+        for px in rgb.chunks_exact(3) {
+            rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+        }
+        image::RgbaImage::from_raw(w, h, rgba)
+            .ok_or_else(|| "No se pudo preparar el SVG".to_string())?
+            .into()
+    } else {
+        let img = image::open(path).map_err(|e| format!("No se pudo abrir la imagen: {e}"))?;
+        let (src_w, src_h) = (img.width(), img.height());
+        if src_w == 0 || src_h == 0 {
+            return Err("La imagen está vacía".into());
+        }
+        // Never above 300 dpi, and never upscaled: the embedded file stays
+        // about the size the PDF already writes for the same sticker.
+        let scale = (px_for(width_mm) as f64 / src_w as f64)
+            .min(px_for(height_mm) as f64 / src_h as f64)
+            .min(1.0);
+        if scale < 1.0 {
+            img.resize_exact(
+                ((src_w as f64 * scale).round() as u32).max(1),
+                ((src_h as f64 * scale).round() as u32).max(1),
+                image::imageops::FilterType::Lanczos3,
+            )
+        } else {
+            img
+        }
+    };
+
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|e| format!("No se pudo preparar el PNG: {e}"))?;
+    Ok(png)
+}
+
+/// Artwork for the SVG as a `data:` URI. A JPEG that already fits at 300 dpi
+/// travels byte for byte, like it does inside the PDF: turning it into a PNG
+/// would multiply the file for no visible gain. A photo that has to shrink is
+/// re-encoded as JPEG, never as PNG; everything else keeps its transparency.
+fn embed_uri(path: &Path, width_mm: f64, height_mm: f64) -> Result<String, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if matches!(ext.as_str(), "jpg" | "jpeg") {
+        let bytes = fs::read(path).map_err(|e| format!("No se pudo leer la imagen: {e}"))?;
+        let (src_w, src_h) = image::image_dimensions(path)
+            .map_err(|e| format!("No se pudo abrir la imagen: {e}"))?;
+        if src_w > 0 && src_h > 0 {
+            if px_for(width_mm) >= src_w && px_for(height_mm) >= src_h {
+                if jpeg_components(&bytes) == Some(3) {
+                    return Ok(format!("data:image/jpeg;base64,{}", BASE64.encode(&bytes)));
+                }
+            }
+            let img = image::open(path).map_err(|e| format!("No se pudo abrir la imagen: {e}"))?;
+            let scale = (px_for(width_mm) as f64 / src_w as f64)
+                .min(px_for(height_mm) as f64 / src_h as f64)
+                .min(1.0);
+            let img = if scale < 1.0 {
+                img.resize_exact(
+                    ((src_w as f64 * scale).round() as u32).max(1),
+                    ((src_h as f64 * scale).round() as u32).max(1),
+                    image::imageops::FilterType::Lanczos3,
+                )
+            } else {
+                img
+            };
+            let mut out = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY)
+                .encode_image(&img)
+                .map_err(|e| format!("No se pudo comprimir la foto: {e}"))?;
+            return Ok(format!("data:image/jpeg;base64,{}", BASE64.encode(&out)));
+        }
+    }
+
+    let png = embed_png(path, width_mm, height_mm)?;
+    Ok(format!("data:image/png;base64,{}", BASE64.encode(&png)))
+}
+
+
+/// The artwork's pixels for the clipboard: an SVG is rasterized at its own size
+/// and 300 dpi, anything else is decoded as it came. tiny-skia keeps pixels
+/// premultiplied, so the alpha is undone before handing them over.
+pub fn clipboard_rgba(path: &Path) -> Result<(usize, usize, Vec<u8>), String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if ext == "svg" {
+        let tree = svg_tree(path)?;
+        let size = tree.size();
+        let (tw, th) = (size.width() as f64, size.height() as f64);
+        if tw <= 0.0 || th <= 0.0 {
+            return Err("El SVG no declara un tamaño utilizable".into());
+        }
+        let scale = (PRINT_DPI / 25.4).min(MAX_RASTER_PX as f64 / tw.max(th));
+        let w = ((tw * scale).round() as u32).max(1);
+        let h = ((th * scale).round() as u32).max(1);
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)
+            .ok_or_else(|| "No se pudo crear el lienzo del SVG".to_string())?;
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::from_scale(w as f32 / tw as f32, h as f32 / th as f32),
+            &mut pixmap.as_mut(),
+        );
+        let mut bytes = Vec::with_capacity((w as usize) * (h as usize) * 4);
+        for px in pixmap.data().chunks_exact(4) {
+            let a = px[3] as u32;
+            if a == 0 {
+                bytes.extend_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            let un = |c: u8| ((c as u32 * 255 + a / 2) / a).min(255) as u8;
+            bytes.extend_from_slice(&[un(px[0]), un(px[1]), un(px[2]), px[3]]);
+        }
+        return Ok((w as usize, h as usize, bytes));
+    }
+
+    let img = image::open(path).map_err(|e| format!("No se pudo abrir la imagen: {e}"))?;
+    let rgba = img.to_rgba8();
+    let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+    Ok((w, h, rgba.into_raw()))
+}
+
+/// Writes the same sheet as SVG, one file per page: every copy is its own group
+/// over a millimetre viewBox, so it can still be moved, resized or recoloured in
+/// a vector editor instead of being a flattened PDF. The artwork travels inside
+/// the file and the cut line is a real path.
+pub fn export_svg(
+    dest: &Path,
+    pages: &[PageSpec],
+    outline: Option<&Outline>,
+) -> Result<Vec<PathBuf>, String> {
+    if pages.is_empty() {
+        return Err("La hoja no tiene páginas que exportar".into());
+    }
+    for page in pages {
+        if !(page.width_mm > 0.0 && page.height_mm > 0.0) {
+            return Err("La página tiene un tamaño no válido".into());
+        }
+    }
+
+    // Every file once, at the largest size it is printed at, like the PDF.
+    let mut unique: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut labels: HashMap<String, String> = HashMap::new();
+    for page in pages {
+        for item in &page.items {
+            if !item.has_art() {
+                continue;
+            }
+            let key = key_of(&item.path);
+            if seen.insert(key.clone()) {
+                labels.insert(key.clone(), item.name.clone());
+                unique.push((key, item.path.clone()));
+            }
+        }
+    }
+
+    let mut aspects: HashMap<String, f64> = HashMap::new();
+    let mut fitted: HashMap<String, (f64, f64)> = HashMap::new();
+    for (key, path) in &unique {
+        let label = label_of(&labels, key);
+        let aspect = intrinsic_aspect(path).map_err(|e| format!("«{label}»: {e}"))?;
+        aspects.insert(key.clone(), aspect);
+        fitted.insert(key.clone(), (0.0, 0.0));
+    }
+    for page in pages {
+        for item in &page.items {
+            if !item.has_art() {
+                continue;
+            }
+            let key = key_of(&item.path);
+            let aspect = aspects.get(&key).copied().unwrap_or(1.0);
+            let (w_mm, h_mm) = fit_inside(item.art_w_mm, item.art_h_mm, aspect);
+            if let Some(slot) = fitted.get_mut(&key) {
+                slot.0 = slot.0.max(w_mm);
+                slot.1 = slot.1.max(h_mm);
+            }
+        }
+    }
+
+    let mut embeds: HashMap<String, String> = HashMap::new();
+    for (key, path) in &unique {
+        let (w_mm, h_mm) = fitted.get(key).copied().unwrap_or((0.0, 0.0));
+        let label = label_of(&labels, key);
+        let uri = embed_uri(path, w_mm, h_mm).map_err(|e| format!("«{label}»: {e}"))?;
+        embeds.insert(key.clone(), uri);
+    }
+
+    let mut shapes: HashMap<String, contour::Shape> = HashMap::new();
+    let stem = dest
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("hoja")
+        .to_string();
+    let parent = dest.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+    let mut written: Vec<PathBuf> = Vec::with_capacity(pages.len());
+
+    for (page_index, page) in pages.iter().enumerate() {
+        let mut svg = String::new();
+        svg.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        svg.push_str(&format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"{:.4}mm\" height=\"{:.4}mm\" viewBox=\"0 0 {:.4} {:.4}\">\n",
+            page.width_mm, page.height_mm, page.width_mm, page.height_mm
+        ));
+
+        for item in &page.items {
+            if !item.has_art() {
+                continue;
+            }
+            let key = key_of(&item.path);
+            let Some(payload) = embeds.get(&key) else {
+                continue;
+            };
+            let aspect = aspects.get(&key).copied().unwrap_or(1.0);
+            let (w_mm, h_mm) = fit_inside(item.art_w_mm, item.art_h_mm, aspect);
+            if !(w_mm > 0.0 && h_mm > 0.0) {
+                continue;
+            }
+            // Millimetres all the way down, the same units as the viewBox, so
+            // an editor moving or resizing the group keeps it in proportion.
+            let cx = item.x_mm + item.art_x_mm + item.art_w_mm / 2.0;
+            let cy = item.y_mm + item.art_y_mm + item.art_h_mm / 2.0;
+            svg.push_str(&format!(
+                "  <g transform=\"translate({cx:.4} {cy:.4}) rotate({:.4})\">\n",
+                item.rotation
+            ));
+            let name = item
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if !name.is_empty() {
+                svg.push_str(&format!("    <title>{}</title>\n", xml_escape(name)));
+            }
+
+            // The silhouette is traced once per page and size, exactly like the
+            // PDF, so the fill and the border follow the same line.
+            let mut outline_d: Option<String> = None;
+            let mut outline_fill: Option<String> = None;
+            if let Some(outline) = outline {
+                let cache_key =
+                    format!("{}|{w_mm:.3}x{h_mm:.3}|{:.2}", key, outline.padding_mm);
+                shapes.entry(cache_key.clone()).or_insert_with(|| {
+                    contour::shape_from_file(&item.path, w_mm, h_mm, outline.padding_mm)
+                        .unwrap_or_else(|_| contour::Shape::rectangle())
+                });
+                if let Some(shape) = shapes.get(&cache_key) {
+                    let mut d = String::new();
+                    for polygon in &shape.contours {
+                        if polygon.len() < 2 {
+                            continue;
+                        }
+                        for (i, (nx, ny)) in polygon.iter().enumerate() {
+                            // Artwork-local point, relative to the art centre.
+                            let lx = nx * w_mm - w_mm / 2.0;
+                            let ly = ny * h_mm - h_mm / 2.0;
+                            d.push_str(&format!(
+                                "{}{lx:.4} {ly:.4} ",
+                                if i == 0 { "M" } else { "L" }
+                            ));
+                        }
+                        d.push_str("Z ");
+                    }
+                    if !d.is_empty() {
+                        outline_fill = item_bg(item, Some(outline)).map(hex_of);
+                        outline_d = Some(d.trim_end().to_string());
+                    }
+                }
+            }
+
+            if let (Some(d), Some(fill)) = (outline_d.as_deref(), outline_fill) {
+                // Painted under the artwork: its transparency shows this fill.
+                svg.push_str(&format!(
+                    "    <path d=\"{d}\" fill=\"{fill}\" stroke=\"none\"/>\n"
+                ));
+            }
+            svg.push_str(&format!(
+                "    <image x=\"{:.4}\" y=\"{:.4}\" width=\"{w_mm:.4}\" height=\"{h_mm:.4}\" preserveAspectRatio=\"none\" xlink:href=\"{payload}\"/>\n",
+                -w_mm / 2.0,
+                -h_mm / 2.0
+            ));
+            if let Some(outline) = outline {
+                if let Some(d) = outline_d {
+                    svg.push_str(&format!(
+                        "    <path d=\"{d}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{:.3}\" stroke-linejoin=\"round\"/>\n",
+                        hex_of(outline.color),
+                        outline.width_mm.max(0.05)
+                    ));
+                }
+            }
+            svg.push_str("  </g>\n");
+        }
+
+        svg.push_str("</svg>\n");
+        let path = if page_index == 0 {
+            dest.to_path_buf()
+        } else {
+            parent.join(format!("{stem}-{}.svg", page_index + 1))
+        };
+        fs::write(&path, svg).map_err(|e| format!("No se pudo guardar el SVG: {e}"))?;
+        written.push(path);
+    }
+    Ok(written)
+}
+
 pub fn export(dest: &Path, pages: &[PageSpec], outline: Option<&Outline>) -> Result<(), String> {
     if pages.is_empty() {
         return Err("La hoja no tiene páginas que exportar".into());
@@ -368,6 +798,7 @@ pub fn export(dest: &Path, pages: &[PageSpec], outline: Option<&Outline>) -> Res
     // Unique files, in order of appearance.
     let mut unique: Vec<(String, PathBuf)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut labels: HashMap<String, String> = HashMap::new();
     for page in pages {
         for item in &page.items {
             if !item.has_art() {
@@ -375,6 +806,7 @@ pub fn export(dest: &Path, pages: &[PageSpec], outline: Option<&Outline>) -> Res
             }
             let key = key_of(&item.path);
             if seen.insert(key.clone()) {
+                labels.insert(key.clone(), item.name.clone());
                 unique.push((key, item.path.clone()));
             }
         }
@@ -384,7 +816,8 @@ pub fn export(dest: &Path, pages: &[PageSpec], outline: Option<&Outline>) -> Res
     // footprint decides the raster resolution.
     let mut sources: HashMap<String, Source> = HashMap::new();
     for (key, path) in &unique {
-        let aspect = intrinsic_aspect(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let label = label_of(&labels, key);
+        let aspect = intrinsic_aspect(path).map_err(|e| format!("«{label}»: {e}"))?;
         sources.insert(
             key.clone(),
             Source {
@@ -413,8 +846,9 @@ pub fn export(dest: &Path, pages: &[PageSpec], outline: Option<&Outline>) -> Res
     let mut images: Vec<Raster> = Vec::new();
     for (key, path) in &unique {
         let source = sources.get_mut(key).expect("file registered above");
+        let label = label_of(&labels, key);
         let raster = load_raster(path, source.fitted_w, source.fitted_h)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+            .map_err(|e| format!("«{label}»: {e}"))?;
         source.index = Some(images.len());
         images.push(raster);
     }
@@ -447,78 +881,16 @@ pub fn export(dest: &Path, pages: &[PageSpec], outline: Option<&Outline>) -> Res
 
         let mut content = String::new();
 
-        // The silhouette is traced once per page: the fill under the artwork
-        // and the border around it must follow exactly the same line.
-        let mut outline_paths: Vec<(usize, String)> = Vec::new();
+        // The silhouette is traced once per item: the fill under that copy and
+        // its border must follow exactly the same line.
+        let mut item_shapes: Vec<Option<String>> = Vec::new();
         if let Some(outline) = outline {
-            for (index, item) in page.items.iter().enumerate() {
-                let Some(source) = sources.get(&key_of(&item.path)) else {
-                    continue;
-                };
-                if !item.has_art() {
-                    continue;
-                }
-                let (w_mm, h_mm) = fit_inside(item.art_w_mm, item.art_h_mm, source.aspect);
-                let cache_key = format!(
-                    "{}|{w_mm:.3}x{h_mm:.3}|{:.2}",
-                    key_of(&item.path),
-                    outline.padding_mm
-                );
-                shapes.entry(cache_key.clone()).or_insert_with(|| {
-                    contour::shape_from_file(&item.path, w_mm, h_mm, outline.padding_mm)
-                        .unwrap_or_else(|_| contour::Shape::rectangle())
-                });
-                outline_paths.push((index, cache_key));
+            for item in &page.items {
+                item_shapes.push(trace_shape(&sources, &mut shapes, outline, item));
             }
         }
 
-        let emit_outline = |content: &mut String| {
-            for (index, key) in &outline_paths {
-                let item = &page.items[*index];
-                let Some(source) = sources.get(&key_of(&item.path)) else {
-                    continue;
-                };
-                let Some(shape) = shapes.get(key) else {
-                    continue;
-                };
-                let (w_mm, h_mm) = fit_inside(item.art_w_mm, item.art_h_mm, source.aspect);
-                let (cx, cy, cos, sin) = item_transform(item, page.height_mm);
-                let art_w = mm_to_pt(w_mm);
-                let art_h = mm_to_pt(h_mm);
-                for polygon in &shape.contours {
-                    if polygon.len() < 2 {
-                        continue;
-                    }
-                    for (i, (nx, ny)) in polygon.iter().enumerate() {
-                        // Artwork-local point, y up, relative to the art centre.
-                        let lx = nx * art_w - art_w / 2.0;
-                        let ly = art_h / 2.0 - ny * art_h;
-                        let px = cx + cos * lx + sin * ly;
-                        let py = cy - sin * lx + cos * ly;
-                        content.push_str(&format!(
-                            "{px:.4} {py:.4} {}\n",
-                            if i == 0 { "m" } else { "l" }
-                        ));
-                    }
-                    content.push_str("h\n");
-                }
-            }
-        };
-
-        if let Some(fill) = outline.and_then(|outline| outline.fill) {
-            if !outline_paths.is_empty() {
-                // Painted before the artwork: what the PNG leaves transparent
-                // shows the sticker's own background, not the paper.
-                content.push_str(&format!(
-                    "{:.4} {:.4} {:.4} rg\n",
-                    fill[0], fill[1], fill[2]
-                ));
-                emit_outline(&mut content);
-                content.push_str("f\n");
-            }
-        }
-
-        for item in &page.items {
+        for (index, item) in page.items.iter().enumerate() {
             let Some(source) = sources.get(&key_of(&item.path)) else {
                 continue;
             };
@@ -530,6 +902,22 @@ pub fn export(dest: &Path, pages: &[PageSpec], outline: Option<&Outline>) -> Res
             }
             // Same "contain" behaviour as the on-screen preview.
             let (w_mm, h_mm) = fit_inside(item.art_w_mm, item.art_h_mm, aspect);
+            let shape = item_shapes
+                .get(index)
+                .and_then(|key| key.as_ref())
+                .and_then(|key| shapes.get(key));
+
+            // Painted before the artwork: what the PNG leaves transparent
+            // shows this copy's own background, not the paper.
+            if let (Some(fill), Some(shape)) = (item_bg(item, outline), shape) {
+                content.push_str(&format!(
+                    "{:.4} {:.4} {:.4} rg\n",
+                    fill[0], fill[1], fill[2]
+                ));
+                emit_shape(&mut content, shape, item, w_mm, h_mm, page.height_mm);
+                content.push_str("f\n");
+            }
+
             let w = mm_to_pt(w_mm);
             let h = mm_to_pt(h_mm);
             let (cx, cy, cos, sin) = item_transform(item, page.height_mm);
@@ -541,10 +929,8 @@ pub fn export(dest: &Path, pages: &[PageSpec], outline: Option<&Outline>) -> Res
                 -h / 2.0,
                 idx
             ));
-        }
 
-        if let Some(outline) = outline {
-            if !outline_paths.is_empty() {
+            if let (Some(outline), Some(shape)) = (outline, shape) {
                 // One continuous line, so the border follows the sticker
                 // without a dash pattern restarting on every contour.
                 content.push_str(&format!(
@@ -554,7 +940,7 @@ pub fn export(dest: &Path, pages: &[PageSpec], outline: Option<&Outline>) -> Res
                     outline.color[1],
                     outline.color[2]
                 ));
-                emit_outline(&mut content);
+                emit_shape(&mut content, shape, item, w_mm, h_mm, page.height_mm);
                 content.push_str("S\n");
             }
         }
@@ -638,6 +1024,8 @@ mod tests {
             height_mm: 297.0,
             items: vec![Item {
                 path: img_path.clone(),
+                name: "sticker".into(),
+                bg: None,
                 x_mm: 10.0,
                 y_mm: 20.0,
                 rotation: 0.0,
@@ -682,12 +1070,79 @@ mod tests {
         img.save_with_format(path, image::ImageFormat::Jpeg).unwrap();
     }
 
+    #[test]
+    fn writes_one_editable_svg_per_page() {
+        let dir = temp_dir("svg-pages");
+        let img_path = dir.join("sticker.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 128]))
+            .save(&img_path)
+            .unwrap();
+
+        let page = || PageSpec {
+            width_mm: 210.0,
+            height_mm: 297.0,
+            items: vec![Item {
+                path: img_path.clone(),
+                name: "sticker".into(),
+                bg: None,
+                x_mm: 10.0,
+                y_mm: 20.0,
+                rotation: 45.0,
+                art_x_mm: 0.0,
+                art_y_mm: 0.0,
+                art_w_mm: 50.0,
+                art_h_mm: 50.0,
+            }],
+        };
+
+        let dest = dir.join("hoja.svg");
+        let written = export_svg(&dest, &[page(), page()], None).unwrap();
+        // SVG has no pages: each one is its own file, named after the first.
+        assert_eq!(written.len(), 2);
+        assert_eq!(written[0], dest);
+        assert!(written[1].ends_with("hoja-2.svg"));
+
+        let text = fs::read_to_string(&written[0]).unwrap();
+        assert!(text.starts_with("<?xml"));
+        assert!(text.contains("width=\"210.0000mm\""));
+        // Every copy is its own group, turned where the sheet shows it.
+        assert!(text.contains("rotate(45.0000)"));
+        // The artwork travels inside the file instead of a link to a local path.
+        assert!(text.contains("data:image/png;base64,"));
+        assert!(!text.contains(&img_path.to_string_lossy().to_string()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn svg_embeds_a_jpeg_that_needs_no_downscale_byte_for_byte() {
+        let dir = temp_dir("svg-jpeg");
+        let img_path = dir.join("foto.jpg");
+        noisy_jpeg(&img_path, 600);
+        let source = fs::read(&img_path).unwrap();
+
+        // 600 px at 50.8 mm is exactly 300 dpi: nothing has to be rescaled.
+        let dest = dir.join("hoja.svg");
+        export_svg(&dest, &[photo_page(&img_path, 50.8)], None).unwrap();
+
+        let text = fs::read_to_string(&dest).unwrap();
+        assert!(text.contains("data:image/jpeg;base64,"));
+        let payload = text.split("data:image/jpeg;base64,").nth(1).unwrap();
+        let payload = payload.split('"').next().unwrap();
+        let decoded = BASE64.decode(payload).unwrap();
+        assert_eq!(decoded, source, "the photo must travel untouched");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn photo_page(path: &Path, mm: f64) -> PageSpec {
         PageSpec {
             width_mm: 100.0,
             height_mm: 100.0,
             items: vec![Item {
                 path: path.to_path_buf(),
+                name: "sticker".into(),
+                bg: None,
                 x_mm: 0.0,
                 y_mm: 0.0,
                 rotation: 0.0,
@@ -754,6 +1209,8 @@ mod tests {
                 height_mm: 100.0,
                 items: vec![Item {
                     path: img_path,
+                    name: "sticker".into(),
+                    bg: None,
                     x_mm: 0.0,
                     y_mm: 0.0,
                     rotation: 0.0,
@@ -811,6 +1268,8 @@ mod tests {
                 height_mm: 100.0,
                 items: vec![Item {
                     path: img_path,
+                    name: "sticker".into(),
+                    bg: None,
                     x_mm: 0.0,
                     y_mm: 0.0,
                     // Square box for a 2:1 image: the art is letterboxed.
@@ -842,6 +1301,8 @@ mod tests {
         let dest = dir.join("reuse.pdf");
         let item = |mm: f64| Item {
             path: img_path.clone(),
+            name: "sticker".into(),
+            bg: None,
             x_mm: 0.0,
             y_mm: 0.0,
             rotation: 0.0,
@@ -892,6 +1353,8 @@ mod tests {
                 height_mm: 100.0,
                 items: vec![Item {
                     path,
+                    name: "sticker".into(),
+                    bg: None,
                     x_mm: 10.0,
                     y_mm: 10.0,
                     rotation: 0.0,
@@ -934,6 +1397,8 @@ mod tests {
     fn item(rotation: f64) -> Item {
         Item {
             path: PathBuf::from("x.png"),
+            name: "sticker".into(),
+            bg: None,
             x_mm: 10.0,
             y_mm: 20.0,
             rotation,
@@ -963,6 +1428,8 @@ mod tests {
                 height_mm: 100.0,
                 items: vec![Item {
                     path: dir.join("nope.png"),
+                    name: "sticker".into(),
+                    bg: None,
                     x_mm: 0.0,
                     y_mm: 0.0,
                     rotation: 0.0,

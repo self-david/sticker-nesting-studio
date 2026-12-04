@@ -408,6 +408,33 @@ button {
   background: var(--panel-3);
 }
 
+/* Toggle: only the stickers cut as their own rectangle. */
+.facet-rect {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--line-soft);
+  color: var(--text);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.facet-rect:hover:not(:disabled) {
+  background: var(--panel-3);
+}
+
+.facet-rect.is-on {
+  background: var(--panel-3);
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px rgba(139, 92, 246, 0.45);
+}
+
+.facet-rect:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
 .facet-tags-popover {
   position: absolute;
   top: calc(100% + 6px);
@@ -1231,6 +1258,80 @@ button {
   padding-top: 16px;
 }
 
+/* The files a pass could not read: one row per file, its name and the reason.
+   The toast only carries the count, so this is where the names live. */
+.failure-panel {
+  width: min(620px, 100%);
+}
+
+.failure-list {
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.failure-row {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-size: 12.5px;
+}
+
+.failure-row:nth-child(odd) {
+  background: var(--panel-2);
+}
+
+.failure-name {
+  flex: 0 0 42%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.failure-message {
+  flex: 1 1 auto;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.missing-actions {
+  display: flex;
+  gap: 8px;
+}
+
+/* Right click menu: the sticker's own file and where it lives, nothing else. */
+.context-menu {
+  position: fixed;
+  z-index: 60;
+  min-width: 220px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-2);
+  box-shadow: 0 12px 28px rgb(0 0 0 / 45%);
+}
+
+.context-menu button {
+  padding: 8px 10px;
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+}
+
+.context-menu button:hover {
+  background: var(--panel);
+}
+
 .sheet-footer {
   display: flex;
   align-items: center;
@@ -1592,6 +1693,124 @@ button {
 .copy-actions {
   display: flex;
   gap: 2px;
+}
+
+/* Quarter turns in the detail panel: only the artwork turns, inside a square,
+   so a wide or tall sticker never grows past the preview box. */
+.detail-turn {
+  width: 106px;
+  height: 106px;
+  display: grid;
+  place-items: center;
+}
+
+.detail-preview .detail-turn img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  transition: transform 0.16s ease-out;
+}
+
+/* Two artworks share one square: the outgoing sticker fades out over the
+   incoming one, so moving the selection never spins one into the other. */
+.thumb-stack {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+}
+
+.thumb-stack img {
+  grid-area: 1 / 1;
+}
+
+.thumb-leaving {
+  animation: thumb-fade-out 0.15s ease-out forwards;
+  pointer-events: none;
+}
+
+.thumb-arriving {
+  animation: thumb-fade-in 0.15s ease-out;
+}
+
+@keyframes thumb-fade-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes thumb-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.preview-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: -4px;
+}
+
+.copy-bg {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 1px;
+  border-radius: 5px;
+}
+
+.copy-bg.is-none {
+  opacity: 0.45;
+}
+
+.sheet-template {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.template-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.template-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.template-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 6px;
+  padding: 2px 4px;
+}
+
+.template-row.is-selected {
+  background: rgba(127, 127, 127, 0.16);
+}
+
+.template-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
 }
 
 .sheet-unplaced {

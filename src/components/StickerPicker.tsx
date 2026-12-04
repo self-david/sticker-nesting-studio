@@ -4,6 +4,7 @@ import { assetUrl, listStickers } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { fmtMm } from "../lib/format";
 import { MAX_COPIES, clamp } from "../lib/sheet";
+import { stickerRotation, useRotationTick } from "../lib/orientation";
 import { Thumb } from "./Thumb";
 
 interface Props {
@@ -19,6 +20,7 @@ interface Props {
  */
 export function StickerPicker({ open, onClose, onAdd, sheetCount }: Props) {
   const { t, locale } = useI18n();
+  useRotationTick();
   const [all, setAll] = useState<Sticker[]>([]);
   const [query, setQuery] = useState("");
   const [quantity, setQuantity] = useState(1);
@@ -133,6 +135,8 @@ export function StickerPicker({ open, onClose, onAdd, sheetCount }: Props) {
                     ext={sticker.ext}
                     alt={sticker.name}
                     compact
+                    turn={stickerRotation(sticker.id)}
+                    aspect={sticker.widthMm / sticker.heightMm}
                   />
                 </div>
                 <div className="picker-main">

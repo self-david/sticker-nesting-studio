@@ -107,6 +107,8 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
         .query_map([], |r| r.get::<_, String>(1))
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
         .unwrap_or_default();
+    // Whether an earlier launch already stored which rule decided `rect`.
+    let had_rule = columns.iter().any(|c| c == "rect_rule");
     for (name, ddl) in [
         ("ai_at", "ALTER TABLE stickers ADD COLUMN ai_at INTEGER NOT NULL DEFAULT 0;"),
         ("serie", "ALTER TABLE stickers ADD COLUMN serie TEXT NOT NULL DEFAULT '';"),
@@ -130,10 +132,33 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
             "optimized_bytes",
             "ALTER TABLE stickers ADD COLUMN optimized_bytes INTEGER NOT NULL DEFAULT 0;",
         ),
+        // What the «rectangular border» filter decided about this artwork,
+        // kept per sticker: importing or deleting never re-reads the whole
+        // library again, not even in the next session. -1 is "to decide".
+        (
+            "rect",
+            "ALTER TABLE stickers ADD COLUMN rect INTEGER NOT NULL DEFAULT -1;",
+        ),
+        // The rule that decided `rect`, written next to the answer: retuning
+        // the outline check makes every stored answer stale instead of
+        // trusting a threshold the code no longer uses.
+        (
+            "rect_rule",
+            "ALTER TABLE stickers ADD COLUMN rect_rule TEXT NOT NULL DEFAULT '';",
+        ),
     ] {
         if !columns.iter().any(|c| c == name) {
             conn.execute_batch(ddl)?;
         }
+    }
+    if !had_rule {
+        // The `rect` column arrived with the outline check the code uses
+        // now, so an answer already stored was made by this same rule and
+        // is kept: upgrading does not decide the whole library again.
+        let _ = conn.execute(
+            "UPDATE stickers SET rect_rule = ?1 WHERE rect >= 0",
+            [crate::contour::rect_rule()],
+        );
     }
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_stickers_serie ON stickers(serie);
@@ -481,7 +506,7 @@ pub fn apply_artwork(conn: &mut Connection, updates: &[ArtworkUpdate]) -> Result
         tx.execute(
             "UPDATE stickers SET file_name = ?2, ext = ?3, kind = ?4, width_px = ?5, \
              height_px = ?6, dpi = ?7, has_alpha = ?8, size_bytes = ?9, optimized_at = ?10, \
-             optimized_bytes = ?11 WHERE id = ?1",
+             optimized_bytes = ?11, rect = -1, rect_rule = '' WHERE id = ?1",
             params![
                 update.id,
                 update.file_name,
@@ -597,6 +622,89 @@ fn tags_map(conn: &Connection) -> HashMap<String, Vec<String>> {
         map.entry(row.0).or_default().push(row.1);
     }
     map
+}
+
+/// The rule the outline check uses now. Retuning any of its numbers makes
+/// every stored answer stale, so the next scan decides the artwork again
+/// instead of trusting a threshold the code no longer uses.
+fn rule() -> String {
+    crate::contour::rect_rule()
+}
+
+/// Ids of the stickers whose cut line is their own rectangle. The answer is
+/// read, never worked out again: a scan, an import or a new session costs no
+/// image.
+pub fn rectangular(conn: &Connection) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT id FROM stickers WHERE rect = 1 AND rect_rule = ?1")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([rule()], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())
+}
+
+/// Artwork the «rectangular border» filter has still to look at: what arrived
+/// or was replaced after the last scan, and what was decided with another
+/// rule. Each id comes with the preview to read, and the artwork when the
+/// preview is gone.
+pub fn rect_pending(conn: &Connection, root: &Path) -> Result<Vec<(String, String)>, String> {
+    let mut stmt = conn
+        .prepare("SELECT id, file_name FROM stickers WHERE rect < 0 OR rect_rule <> ?1")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([rule()], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| e.to_string())?;
+    let files = root.join("files");
+    let thumbs = root.join("thumbs");
+    let mut pending = Vec::new();
+    for row in rows {
+        let (id, file_name) = row.map_err(|e| e.to_string())?;
+        let thumb = thumbs.join(format!("{id}.png"));
+        let thumb_jpg = thumbs.join(format!("{id}.jpg"));
+        let path = if thumb_jpg.is_file() {
+            thumb_jpg
+        } else if thumb.is_file() {
+            thumb
+        } else {
+            files.join(&file_name)
+        };
+        pending.push((id, path.to_string_lossy().to_string()));
+    }
+    Ok(pending)
+}
+
+/// Remembers what the scan decided, so the next scan only looks at newer
+/// artwork. A file that could not be read stays undecided for a later try.
+pub fn set_rect(conn: &Connection, decided: &[(String, Option<bool>)]) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    {
+        let mut stmt = tx
+            .prepare("UPDATE stickers SET rect = ?1, rect_rule = ?2 WHERE id = ?3")
+            .map_err(|e| e.to_string())?;
+        let rule = rule();
+        for (id, rect) in decided {
+            if let Some(rect) = rect {
+                stmt.execute(params![if *rect { 1 } else { 0 }, rule, id])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
+/// Forgets every decision, for artwork replaced outside the app or for a
+/// retuned outline check: the next scan looks at the whole library again.
+/// Returns how many answers were dropped.
+pub fn reset_rect(conn: &Connection) -> Result<usize, String> {
+    conn.execute(
+        "UPDATE stickers SET rect = -1, rect_rule = '' WHERE rect >= 0 OR rect_rule <> ''",
+        [],
+    )
+    .map_err(|e| e.to_string())
 }
 
 pub fn list(
@@ -838,7 +946,8 @@ pub fn replace_restored(conn: &mut Connection, s: &RestoredSticker) -> Result<()
         "UPDATE stickers SET name = ?2, file_name = ?3, ext = ?4, kind = ?5, width_px = ?6, \
          height_px = ?7, width_mm = ?8, height_mm = ?9, dpi = ?10, has_alpha = ?11, \
          size_bytes = ?12, created_at = ?13, ai_at = ?14, serie = ?15, tipo = ?16, \
-         classified_at = ?17, texto = ?18, hash = ?19 WHERE id = ?1",
+         classified_at = ?17, texto = ?18, hash = ?19, rect = -1, rect_rule = '' \
+         WHERE id = ?1",
         params![
             s.id,
             s.name,
@@ -1375,6 +1484,62 @@ mod tests {
         for name in ["serie", "tipo", "classified_at", "texto"] {
             assert!(cols.iter().any(|c| c == name), "falta la columna {name}");
         }
+        assert!(cols.iter().any(|c| c == "rect"), "falta la columna rect");
+        assert!(cols.iter().any(|c| c == "rect_rule"), "falta la columna rect_rule");
+    }
+
+    #[test]
+    fn a_retuned_rule_reopens_the_answers() {
+        let dir = std::env::temp_dir().join(format!("sns-rect-rule-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("files")).unwrap();
+        let conn = library();
+        set_rect(&conn, &[("a".into(), Some(true))]).unwrap();
+        assert_eq!(rectangular(&conn).unwrap(), vec!["a".to_string()]);
+
+        // The outline check was retuned: an answer from the old numbers is
+        // not trusted, and the artwork is looked at again.
+        conn.execute("UPDATE stickers SET rect_rule = 'umbral viejo'", [])
+            .unwrap();
+        assert!(rectangular(&conn).unwrap().is_empty());
+        assert_eq!(rect_pending(&conn, &dir).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn resetting_the_filter_forgets_every_decision() {
+        let dir = std::env::temp_dir().join(format!("sns-rect-reset-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("files")).unwrap();
+        let conn = library();
+        set_rect(&conn, &[("a".into(), Some(false))]).unwrap();
+        assert_eq!(reset_rect(&conn).unwrap(), 1);
+        assert!(rectangular(&conn).unwrap().is_empty());
+        assert_eq!(rect_pending(&conn, &dir).unwrap().len(), 1);
+        // A second reset has nothing left to forget.
+        assert_eq!(reset_rect(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_rectangular_answer_is_kept_between_scans() {
+        let dir = std::env::temp_dir().join(format!("sns-rect-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("files")).unwrap();
+        std::fs::create_dir_all(dir.join("thumbs")).unwrap();
+        let conn = library();
+
+        // Undecided at first: the scan has to look at the artwork.
+        let pending = rect_pending(&conn, &dir).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0, "a");
+        assert_eq!(Path::new(&pending[0].1), dir.join("files").join("a.png"));
+        assert!(rectangular(&conn).unwrap().is_empty());
+
+        set_rect(&conn, &[("a".into(), Some(true))]).unwrap();
+        // Kept: the next scan, and the next session, read the answer and
+        // have no artwork left to look at.
+        assert!(rect_pending(&conn, &dir).unwrap().is_empty());
+        assert_eq!(rectangular(&conn).unwrap(), vec!["a".to_string()]);
+
+        // A file that could not be read stays open for the next scan.
+        set_rect(&conn, &[("a".into(), None)]).unwrap();
+        assert_eq!(rectangular(&conn).unwrap(), vec!["a".to_string()]);
     }
 
     #[test]
