@@ -1647,6 +1647,94 @@ async fn attached_domains(
         .unwrap_or_default())
 }
 
+/// One custom domain of the Pages project, as Settings lists it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Domain {
+    pub name: String,
+    pub status: String,
+}
+
+/// The domains already attached to the project: the ones Settings offers, so a
+/// saved list never goes out of date with what Cloudflare really has.
+pub async fn domains(store: &Store) -> Result<Vec<Domain>, String> {
+    if store.api_token.trim().is_empty() {
+        return Err("Conecta Cloudflare primero".into());
+    }
+    if store.project.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let client = client()?;
+    Ok(attached_domains(&client, store)
+        .await?
+        .into_iter()
+        .map(|(name, status)| Domain { name, status })
+        .collect())
+}
+
+/// Picks one of the project's domains as the site address. Adding comes first,
+/// so this never brings a new domain in: it only chooses between the ones the
+/// project already has (an empty name goes back to `pages.dev`).
+pub async fn use_domain(
+    root: &Path,
+    store: &mut Store,
+    domain: &str,
+) -> Result<DomainReport, String> {
+    let domain = domain
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    if store.api_token.trim().is_empty() {
+        return Err("Falta el API Token de Cloudflare en Ajustes".into());
+    }
+    if domain.is_empty() {
+        store.domain.clear();
+        store.domain_ok = false;
+        store.last_url = site_url(store);
+        save(root, store)?;
+        return Ok(DomainReport {
+            status: "pages".to_string(),
+            message: format!(
+                "El sitio usa https://{}.pages.dev.",
+                store.project
+            ),
+            site_url: site_url(store),
+        });
+    }
+    let client = client()?;
+    ensure_project(&client, store).await?;
+    let list = attached_domains(&client, store).await?;
+    let state = list
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(&domain))
+        .map(|(_, state)| state.clone())
+        .unwrap_or_default();
+    if state.is_empty() {
+        return Err(format!(
+            "{domain} no está añadido a este proyecto. Añádelo primero con el botón «Añadir»."
+        ));
+    }
+    store.domain = domain.clone();
+    store.domain_ok = state == "active";
+    store.last_url = site_url(store);
+    save(root, store)?;
+    let message = if state == "active" {
+        format!("El sitio usa https://{domain}.")
+    } else {
+        format!(
+            "{domain} aún no está activo ({state}); el sitio responde en https://{}.pages.dev hasta que Cloudflare lo active.",
+            store.project
+        )
+    };
+    Ok(DomainReport {
+        status: state,
+        message,
+        site_url: site_url(store),
+    })
+}
+
 /// Adds the custom domain to the Pages project and, when the zone is known,
 /// creates the CNAME that points it at the project.
 pub async fn set_domain(

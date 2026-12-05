@@ -1682,6 +1682,25 @@ async fn publish_domain(
     publish::set_domain(&root, &mut store, &domain, &zone_id).await
 }
 
+/// The custom domains the project already has, for the list in Settings.
+#[tauri::command]
+async fn publish_domains(state: State<'_, AppState>) -> Result<Vec<publish::Domain>, String> {
+    let store = publish::load(&state.root);
+    publish::domains(&store).await
+}
+
+/// Chooses one of those domains (or `pages.dev` with an empty name) as the
+/// address the next deployment and the site links use.
+#[tauri::command]
+async fn publish_domain_use(
+    state: State<'_, AppState>,
+    domain: String,
+) -> Result<publish::DomainReport, String> {
+    let root = state.root.clone();
+    let mut store = publish::load(&root);
+    publish::use_domain(&root, &mut store, &domain).await
+}
+
 /// Re-checks the saved custom domain, so it starts being the site address as
 /// soon as Cloudflare activates it, without publishing again.
 #[tauri::command]
@@ -1981,6 +2000,8 @@ pub fn run() {
             publish_deploy,
             publish_preview,
             publish_domain,
+            publish_domains,
+            publish_domain_use,
             publish_domain_check,
             publish_order_link,
             reveal_library,

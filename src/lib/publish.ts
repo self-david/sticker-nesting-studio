@@ -95,6 +95,22 @@ export function publishDomain(domain: string, zoneId: string): Promise<DomainRep
   return invoke<DomainReport>("publish_domain", { domain, zoneId });
 }
 
+/** One custom domain already attached to the Pages project. */
+export interface PublishDomain {
+  name: string;
+  status: string;
+}
+
+/** The domains the project has, so Settings can offer them as a list. */
+export function publishDomains(): Promise<PublishDomain[]> {
+  return invoke<PublishDomain[]>("publish_domains");
+}
+
+/** Uses one of those domains; an empty name goes back to `pages.dev`. */
+export function publishDomainUse(domain: string): Promise<DomainReport> {
+  return invoke<DomainReport>("publish_domain_use", { domain });
+}
+
 /** Re-reads the saved domain: once Cloudflare activates it, the site uses it. */
 export function publishDomainCheck(): Promise<DomainReport> {
   return invoke<DomainReport>("publish_domain_check");

@@ -20,11 +20,14 @@ import {
   publishPreview,
   publishDomain,
   publishDomainCheck,
+  publishDomains,
+  publishDomainUse,
   publishOpenCloudflare,
   publishOrderLink,
   publishSave,
   publishStatus,
   publishZones,
+  type PublishDomain,
   type PublishStatus,
   type PublishZone,
 } from "../lib/publish";
@@ -306,7 +309,7 @@ function PublishCard({
   const [domain, setDomain] = useState("");
   const [token, setToken] = useState("");
   const [busy, setBusy] = useState<
-    "save" | "deploy" | "domain" | "check" | "preview" | null
+    "save" | "deploy" | "domain" | "domainAdd" | "domainUse" | "check" | "preview" | null
   >(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -319,6 +322,8 @@ function PublishCard({
   const [zoneChoice, setZoneChoice] = useState("");
   const [subdomain, setSubdomain] = useState("stickers");
   const [zoneError, setZoneError] = useState<string | null>(null);
+  const [domains, setDomains] = useState<PublishDomain[]>([]);
+  const [newDomain, setNewDomain] = useState("");
   const [failed, setFailed] = useState<"account" | "domain" | "publish" | "link" | null>(null);
   const [linkOk, setLinkOk] = useState(false);
 
@@ -484,10 +489,20 @@ function PublishCard({
     }
   };
 
+  // The domains already attached to the project: the list the card offers.
+  const loadDomains = async () => {
+    try {
+      setDomains(await publishDomains());
+    } catch {
+      setDomains([]);
+    }
+  };
+
   useEffect(() => {
     if (!isTauri || !status?.hasToken) return;
     void loadZones(status?.domain ?? "");
-  }, [status?.hasToken, status?.accountId]);
+    void loadDomains();
+  }, [status?.hasToken, status?.accountId, status?.project]);
 
   const applyDomain = async () => {
     const zone = zones.find((item) => item.id === zoneChoice);
@@ -504,6 +519,7 @@ function PublishCard({
       applyStatus(saved);
       const result = await publishDomain(target, zone?.id ?? "");
       applyStatus(await publishStatus());
+      void loadDomains();
       setFailed(null);
       setNote(result.message);
     } catch (err) {
@@ -522,8 +538,51 @@ function PublishCard({
     try {
       const report = await publishDomainCheck();
       applyStatus(await publishStatus());
+      void loadDomains();
       setFailed(null);
       setNote(report.message);
+    } catch (err) {
+      setFailed("domain");
+      setError(String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  // Adds a domain typed in the small form: one input, one button. The zone is
+  // only passed when it is picked, so Cloudflare can also create the CNAME.
+  const addDomain = async () => {
+    const target = newDomain.trim().toLowerCase();
+    if (!target) return;
+    const zone = zones.find(
+      (item) => target === item.name || target.endsWith(`.${item.name}`),
+    );
+    setBusy("domainAdd");
+    setNote(null);
+    try {
+      const result = await publishDomain(target, zone?.id ?? "");
+      applyStatus(await publishStatus());
+      setNewDomain("");
+      void loadDomains();
+      setFailed(null);
+      setNote(result.message);
+    } catch (err) {
+      setFailed("domain");
+      setError(String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  // Chooses one of the saved domains for the site, with no deploy.
+  const useDomain = async (target: string) => {
+    setBusy("domainUse");
+    setNote(null);
+    try {
+      const result = await publishDomainUse(target);
+      applyStatus(await publishStatus());
+      setFailed(null);
+      setNote(result.message);
     } catch (err) {
       setFailed("domain");
       setError(String(err));
@@ -715,6 +774,49 @@ function PublishCard({
               )}
             </div>
           )}
+          <div className="publish-domain">
+            <strong className="small">{t("publish.domainsTitle")}</strong>
+            <div className="publish-actions">
+              <input
+                className="text-input"
+                value={newDomain}
+                placeholder={t("publish.domainAddPlaceholder")}
+                spellCheck={false}
+                autoComplete="off"
+                disabled={locked}
+                onChange={(e) => setNewDomain(e.target.value)}
+              />
+              <button
+                className="ghost-btn"
+                onClick={() => void addDomain()}
+                disabled={locked || !newDomain.trim() || !project.trim()}
+              >
+                {busy === "domainAdd" ? t("publish.domainAddBusy") : t("publish.domainAdd")}
+              </button>
+            </div>
+            <div className="publish-actions">
+              <span className="muted small">{t("publish.domainUse")}</span>
+              <select
+                className="text-input"
+                value={status?.domain ?? ""}
+                disabled={locked || domains.length === 0}
+                onChange={(e) => void useDomain(e.target.value)}
+              >
+                <option value="">{t("publish.domainDefault", { host })}</option>
+                {domains.map((item) => (
+                  <option key={item.name} value={item.name}>
+                    {`${item.name} · ${item.status === "active" ? t("publish.domainActive") : item.status}`}
+                  </option>
+                ))}
+                {status?.domain && !domains.some((item) => item.name === status.domain) && (
+                  <option value={status.domain}>{status.domain}</option>
+                )}
+              </select>
+            </div>
+            {domains.length === 0 && (
+              <span className="publish-tip">{t("publish.domainNoneYet")}</span>
+            )}
+          </div>
           {status?.domain && (
             <div className="publish-actions">
               <span className={`publish-pill ${status.domainOk ? "ok" : "wait"}`}>

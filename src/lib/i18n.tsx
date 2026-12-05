@@ -114,6 +114,15 @@ export const es = {
   "publish.domainChecking": "Comprobando…",
   "publish.domainPendingHint":
     "El sitio sigue en pages.dev hasta que Cloudflare active el dominio. Puedes comprobarlo cuando quieras, sin volver a publicar.",
+  "publish.domainsTitle": "Tus dominios",
+  "publish.domainAddPlaceholder": "stickers.midominio.com",
+  "publish.domainAdd": "Añadir dominio",
+  "publish.domainAddBusy": "Añadiendo…",
+  "publish.domainUse": "Dominio del sitio",
+  "publish.domainDefault": "pages.dev ({{host}})",
+  "publish.domainActive": "activo",
+  "publish.domainNoneYet":
+    "Añade un dominio o un subdominio con el campo de arriba y elíguelo aquí; el deploy usará el que esté seleccionado.",
   "publish.tokenHelpTitle": "Cómo consigo el token (3 clics)",
   "publish.tokenHelp1":
     "En «Crear el token», pulsa «Create Custom Token» y ponle un nombre cualquiera.",
@@ -612,6 +621,15 @@ const en: Record<MessageKey, string> = {
   "publish.domainChecking": "Checking…",
   "publish.domainPendingHint":
     "The site stays on pages.dev until Cloudflare activates the domain. You can check it whenever you like, without publishing again.",
+  "publish.domainsTitle": "Your domains",
+  "publish.domainAddPlaceholder": "stickers.mydomain.com",
+  "publish.domainAdd": "Add domain",
+  "publish.domainAddBusy": "Adding…",
+  "publish.domainUse": "Site domain",
+  "publish.domainDefault": "pages.dev ({{host}})",
+  "publish.domainActive": "active",
+  "publish.domainNoneYet":
+    "Add a domain or subdomain with the field above and pick it here; the deploy uses whichever is selected.",
   "publish.tokenHelpTitle": "How do I get the token (3 clicks)",
   "publish.tokenHelp1":
     "In «Create the token», press «Create Custom Token» and give it any name.",
