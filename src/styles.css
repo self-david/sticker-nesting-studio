@@ -2914,6 +2914,10 @@ button.grid-group:hover .grid-group-label {
   color: var(--muted);
 }
 
+.publish-tip.warn {
+  color: #d69e2e;
+}
+
 .publish-help {
   border: 1px solid var(--line-soft);
   border-radius: 10px;

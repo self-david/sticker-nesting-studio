@@ -319,6 +319,7 @@ function PublishCard({
   const [cloudflareBusy, setCloudflareBusy] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [zones, setZones] = useState<PublishZone[]>([]);
+  const [zonesError, setZonesError] = useState<string | null>(null);
   const [domains, setDomains] = useState<PublishDomain[]>([]);
   const [newDomain, setNewDomain] = useState("");
   const [failed, setFailed] = useState<"account" | "domain" | "publish" | "link" | null>(null);
@@ -467,12 +468,14 @@ function PublishCard({
 
   // The zones are only used to find the matching one when a domain is added, so
   // Cloudflare can also create its CNAME. Without them the domain is still
-  // attached and the DNS record is left to the user.
+  // attached and the DNS record is left to the user, so the card says it.
   const loadZones = async () => {
     try {
       setZones(await publishZones());
-    } catch {
+      setZonesError(null);
+    } catch (err) {
       setZones([]);
+      setZonesError(String(err));
     }
   };
 
@@ -710,6 +713,16 @@ function PublishCard({
                 {busy === "domainAdd" ? t("publish.domainAddBusy") : t("publish.domainAdd")}
               </button>
             </div>
+            {zonesError && (
+              <>
+                <span className="publish-tip warn">{zonesError}</span>
+                <span className="publish-tip warn">
+                  {t("publish.zonesNoCname", {
+                    target: `${project.trim() || "mi-proyecto"}.pages.dev`,
+                  })}
+                </span>
+              </>
+            )}
             <div className="publish-actions">
               <span className="muted small">{t("publish.domainUse")}</span>
               <select

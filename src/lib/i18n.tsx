@@ -117,6 +117,8 @@ export const es = {
   "publish.domainAddPlaceholder": "stickers.midominio.com",
   "publish.domainAdd": "Añadir dominio",
   "publish.domainAddBusy": "Añadiendo…",
+  "publish.zonesNoCname":
+    "Sin la lista de dominios, el CNAME no se crea solo: añade el registro a mano apuntando a {{target}}. El sitio sigue funcionando en pages.dev.",
   "publish.domainUse": "Dominio del sitio",
   "publish.domainDefault": "pages.dev ({{host}})",
   "publish.domainActive": "activo",
@@ -619,6 +621,8 @@ const en: Record<MessageKey, string> = {
   "publish.domainAddPlaceholder": "stickers.mydomain.com",
   "publish.domainAdd": "Add domain",
   "publish.domainAddBusy": "Adding…",
+  "publish.zonesNoCname":
+    "Without the domains list, the CNAME is not created for you: add the record by hand pointing at {{target}}. The site keeps working on pages.dev.",
   "publish.domainUse": "Site domain",
   "publish.domainDefault": "pages.dev ({{host}})",
   "publish.domainActive": "active",
