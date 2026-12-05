@@ -19,6 +19,7 @@ import {
   publishDeploy,
   publishPreview,
   publishDomain,
+  publishDomainCheck,
   publishOpenCloudflare,
   publishOrderLink,
   publishSave,
@@ -304,7 +305,9 @@ function PublishCard({
   const [title, setTitle] = useState("");
   const [domain, setDomain] = useState("");
   const [token, setToken] = useState("");
-  const [busy, setBusy] = useState<"save" | "deploy" | "domain" | "preview" | null>(null);
+  const [busy, setBusy] = useState<
+    "save" | "deploy" | "domain" | "check" | "preview" | null
+  >(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
@@ -511,6 +514,24 @@ function PublishCard({
     }
   };
 
+  // A domain is often approved minutes after it was connected, so this asks
+  // Cloudflare again: the site switches to it without publishing.
+  const checkDomain = async () => {
+    setBusy("check");
+    setNote(null);
+    try {
+      const report = await publishDomainCheck();
+      applyStatus(await publishStatus());
+      setFailed(null);
+      setNote(report.message);
+    } catch (err) {
+      setFailed("domain");
+      setError(String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
   // Reads a group link built by the site; the app owns the sheet it becomes.
   const readOrder = async () => {
     if (!orderText.trim()) return;
@@ -694,6 +715,25 @@ function PublishCard({
               )}
             </div>
           )}
+          {status?.domain && (
+            <div className="publish-actions">
+              <span className={`publish-pill ${status.domainOk ? "ok" : "wait"}`}>
+                {status.domainOk
+                  ? t("publish.domainLive", { domain: status.domain })
+                  : t("publish.domainPending", { domain: status.domain })}
+              </span>
+              <button
+                className="ghost-btn"
+                onClick={() => void checkDomain()}
+                disabled={locked}
+              >
+                {busy === "check" ? t("publish.domainChecking") : t("publish.domainCheck")}
+              </button>
+              {!status.domainOk && (
+                <span className="publish-tip">{t("publish.domainPendingHint")}</span>
+              )}
+            </div>
+          )}
           {zoneError && (
             <div className="publish-actions">
               <span className="publish-tip">{zoneError}</span>
@@ -708,7 +748,20 @@ function PublishCard({
       <div className="publish-step">
         <span className="publish-step-num">2</span>
         <div className="publish-step-body">
-          <strong>{t("publish.step3")}</strong>
+          <div className="publish-step-head">
+            <strong>{t("publish.step3")}</strong>
+            <span
+              className={`publish-pill ${
+                busy === "deploy" ? "busy" : status?.lastAt ? "ok" : "wait"
+              }`}
+            >
+              {busy === "deploy"
+                ? t("publish.stateDeploying")
+                : status?.lastAt
+                  ? t("publish.stateLive")
+                  : t("publish.stateDraft")}
+            </span>
+          </div>
           <span className="muted small">{t("publish.step3Note")}</span>
           <div className="publish-actions">
             <button className="primary-btn publish-cta" onClick={() => void deploy()} disabled={locked}>

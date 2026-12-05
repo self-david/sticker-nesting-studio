@@ -1682,6 +1682,17 @@ async fn publish_domain(
     publish::set_domain(&root, &mut store, &domain, &zone_id).await
 }
 
+/// Re-checks the saved custom domain, so it starts being the site address as
+/// soon as Cloudflare activates it, without publishing again.
+#[tauri::command]
+async fn publish_domain_check(
+    state: State<'_, AppState>,
+) -> Result<publish::DomainReport, String> {
+    let root = state.root.clone();
+    let mut store = publish::load(&root);
+    publish::check_domain(&root, &mut store).await
+}
+
 /// Reads a group link built by the site: the stickers and how many of each.
 #[tauri::command]
 fn publish_order_link(
@@ -1970,6 +1981,7 @@ pub fn run() {
             publish_deploy,
             publish_preview,
             publish_domain,
+            publish_domain_check,
             publish_order_link,
             reveal_library,
             reveal_artwork,

@@ -1215,6 +1215,104 @@ fn content_type(name: &str) -> &'static str {
     }
 }
 
+/// Asks Cloudflare which of these hashes its store still does not have.
+async fn missing_hashes(
+    client: &reqwest::Client,
+    jwt: &str,
+    hashes: &[String],
+) -> Result<Vec<String>, String> {
+    let response = client
+        .post(format!("{API}/pages/assets/check-missing"))
+        .bearer_auth(jwt)
+        .json(&serde_json::json!({ "hashes": hashes }))
+        .send()
+        .await
+        .map_err(|e| format!("No se pudo comprobar los archivos ya subidos: {e}"))?;
+    if !response.status().is_success() {
+        return Err(api_error(response).await);
+    }
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| format!("Cloudflare devolvió una respuesta ilegible: {e}"))?;
+    Ok(body
+        .get("result")
+        .and_then(|value| value.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|value| value.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// Uploads these files in chunks (max ~40 files / 8 MB per request).
+async fn upload_files(
+    client: &reqwest::Client,
+    jwt: &str,
+    to_upload: &[(String, PathBuf, String)],
+) -> Result<(), String> {
+    let mut i = 0usize;
+    while i < to_upload.len() {
+        let mut chunk_entries: Vec<(String, PathBuf, String)> = Vec::new();
+        let mut chunk_bytes: usize = 0;
+        while i < to_upload.len() && chunk_entries.len() < 40 {
+            let (name, path, _hash) = &to_upload[i];
+            let size = fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
+            if !chunk_entries.is_empty() && chunk_bytes + size > 8 * 1024 * 1024 {
+                break;
+            }
+            chunk_entries.push((name.clone(), path.clone(), _hash.clone()));
+            chunk_bytes += size;
+            i += 1;
+        }
+        let mut payload = Vec::new();
+        for (name, path, hash) in &chunk_entries {
+            let bytes = fs::read(path).map_err(|e| format!("No se pudo leer {name}: {e}"))?;
+            let ct = content_type(name);
+            payload.push(serde_json::json!({
+                "key": hash,
+                "value": STANDARD.encode(&bytes),
+                "metadata": { "contentType": ct },
+                "base64": true
+            }));
+        }
+        if payload.is_empty() {
+            continue;
+        }
+        let resp = client
+            .post(format!("{API}/pages/assets/upload"))
+            .bearer_auth(jwt)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("No se pudo subir un lote de archivos: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(api_error(resp).await);
+        }
+    }
+    Ok(())
+}
+
+/// Marks the hashes as uploaded and returns the ones Cloudflare still misses.
+async fn confirm_and_check(
+    client: &reqwest::Client,
+    jwt: &str,
+    hashes: &[String],
+) -> Result<Vec<String>, String> {
+    let response = client
+        .post(format!("{API}/pages/assets/upsert-hashes"))
+        .bearer_auth(jwt)
+        .json(&serde_json::json!({ "hashes": hashes }))
+        .send()
+        .await
+        .map_err(|e| format!("No se pudo confirmar los archivos subidos: {e}"))?;
+    if !response.status().is_success() {
+        return Err(api_error(response).await);
+    }
+    missing_hashes(client, jwt, hashes).await
+}
+
 /// Builds the site and uploads it to Cloudflare Pages (Direct Upload). Pages
 /// keeps every file it already has by hash, so a re-deploy only stores the new
 /// stickers and the pages that mention them.
@@ -1279,80 +1377,41 @@ pub async fn deploy(root: &Path, store: &mut Store, stickers: &[db::Sticker]) ->
 
     // 2. Which hashes are missing on Cloudflare's side.
     let unique_hashes: Vec<String> = seen_hashes.iter().cloned().collect();
-    let check_resp = client
-        .post(format!("{API}/pages/assets/check-missing"))
-        .bearer_auth(&jwt)
-        .json(&serde_json::json!({ "hashes": unique_hashes }))
-        .send()
-        .await
-        .map_err(|e| format!("No se pudo comprobar los archivos ya subidos: {e}"))?;
-    let missing: std::collections::BTreeSet<String> = if check_resp.status().is_success() {
-        let v: serde_json::Value = check_resp.json().await.unwrap_or_default();
-        v.get("result")
-            .and_then(|r| r.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        // If the check fails, upload everything.
-        seen_hashes.clone()
-    };
+    let missing: std::collections::BTreeSet<String> =
+        missing_hashes(&client, &jwt, &unique_hashes)
+            .await?
+            .into_iter()
+            .collect();
 
-    // 3. Upload missing files in chunks (max ~40 files / 8 MB per request).
+    // 3. Upload missing files.
     let to_upload: Vec<(String, PathBuf, String)> = file_info
         .iter()
         .filter(|(_, _, h)| missing.contains(h))
         .cloned()
         .collect();
-    let mut i = 0usize;
-    while i < to_upload.len() {
-        let mut chunk_entries: Vec<(String, PathBuf, String)> = Vec::new();
-        let mut chunk_bytes: usize = 0;
-        while i < to_upload.len() && chunk_entries.len() < 40 {
-            let (name, path, _hash) = &to_upload[i];
-            let size = fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
-            if !chunk_entries.is_empty() && chunk_bytes + size > 8 * 1024 * 1024 {
-                break;
-            }
-            chunk_entries.push((name.clone(), path.clone(), _hash.clone()));
-            chunk_bytes += size;
-            i += 1;
-        }
-        let mut payload = Vec::new();
-        for (name, path, hash) in &chunk_entries {
-            let bytes = fs::read(path).map_err(|e| format!("No se pudo leer {name}: {e}"))?;
-            let ct = content_type(name);
-            payload.push(serde_json::json!({
-                "key": hash,
-                "value": STANDARD.encode(&bytes),
-                "metadata": { "contentType": ct },
-                "base64": true
-            }));
-        }
-        if !payload.is_empty() {
-            let resp = client
-                .post(format!("{API}/pages/assets/upload"))
-                .bearer_auth(&jwt)
-                .json(&payload)
-                .send()
-                .await
-                .map_err(|e| format!("No se pudo subir un lote de archivos: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(api_error(resp).await);
-            }
-        }
-    }
+    upload_files(&client, &jwt, &to_upload).await?;
 
-    // 4. Confirm the hashes.
-    let _ = client
-        .post(format!("{API}/pages/assets/upsert-hashes"))
-        .bearer_auth(&jwt)
-        .json(&serde_json::json!({ "hashes": unique_hashes }))
-        .send()
-        .await;
+    // 4. Confirm the hashes and check Cloudflare really kept every file: a
+    // deployment that mentions a file Cloudflare does not have answers 500 on
+    // every page. A half-finished upload must never become a deployment, so
+    // what is still missing is uploaded once more and the deploy fails.
+    let mut still = confirm_and_check(&client, &jwt, &unique_hashes).await?;
+    if !still.is_empty() {
+        let retry: Vec<(String, PathBuf, String)> = file_info
+            .iter()
+            .filter(|(_, _, hash)| still.iter().any(|missing| missing == hash))
+            .cloned()
+            .collect();
+        upload_files(&client, &jwt, &retry).await?;
+        still = confirm_and_check(&client, &jwt, &unique_hashes).await?;
+    }
+    if !still.is_empty() {
+        return Err(format!(
+            "Cloudflare no guardó {} de los {} archivos del sitio y el sitio no se actualizó; vuelve a intentarlo.",
+            still.len(),
+            unique_hashes.len()
+        ));
+    }
 
     // 5. Create the deployment (manifest only).
     let mut form = reqwest::multipart::Form::new();
@@ -1414,6 +1473,22 @@ pub async fn deploy(root: &Path, store: &mut Store, stickers: &[db::Sticker]) ->
     store.last_at = now_ms();
     store.last_stickers = built.stickers;
     save(root, store)?;
+
+    // Un dominio guardado como conectado puede haber dejado de estarlo (o no
+    // haberlo estado nunca): el deploy es el momento de comprobarlo, para que
+    // la tarjeta no siga ofreciendo una dirección que no existe.
+    if store.domain_ok && !store.domain.trim().is_empty() {
+        if let Ok(list) = attached_domains(&client, store).await {
+            let active = list.iter().any(|(name, state)| {
+                name.eq_ignore_ascii_case(store.domain.trim()) && state == "active"
+            });
+            if !active {
+                store.domain_ok = false;
+                store.last_url = site_url(store);
+                save(root, store)?;
+            }
+        }
+    }
 
     Ok(DeployReport {
         url: store.last_url.clone(),
@@ -1534,6 +1609,44 @@ async fn upsert_cname(
     }
 }
 
+/// The custom domains attached to the project, with Cloudflare's status for
+/// each one. The project's own `pages.dev` address is not included.
+async fn attached_domains(
+    client: &reqwest::Client,
+    store: &Store,
+) -> Result<Vec<(String, String)>, String> {
+    let response = client
+        .get(format!(
+            "{API}/accounts/{}/pages/projects/{}/domains?per_page=50",
+            store.account_id, store.project
+        ))
+        .bearer_auth(&store.api_token)
+        .send()
+        .await
+        .map_err(|e| format!("No se pudo leer los dominios del proyecto: {e}"))?;
+    if !response.status().is_success() {
+        return Err(api_error(response).await);
+    }
+    let body: serde_json::Value = response.json().await.unwrap_or_default();
+    Ok(body
+        .get("result")
+        .and_then(|value| value.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|entry| {
+                    let name = entry.get("name")?.as_str()?.to_string();
+                    let status = entry
+                        .get("status")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("pending")
+                        .to_string();
+                    Some((name, status))
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 /// Adds the custom domain to the Pages project and, when the zone is known,
 /// creates the CNAME that points it at the project.
 pub async fn set_domain(
@@ -1594,15 +1707,19 @@ pub async fn set_domain(
             .and_then(|error| error.get("code"))
             .and_then(|value| value.as_i64())
             .unwrap_or(0);
-        // 8000011: the domain is already on this project.
-        if code == 8_000_011 {
-            (
-                "pending".to_string(),
+        // 8000011: already on this project; 8000018: already on another one.
+        if code == 8_000_011 || code == 8_000_018 {
+            let message = if code == 8_000_018 {
+                format!(
+                    "Cloudflare dice que {domain} ya está asociado a otro proyecto de Pages. Bórralo en ese proyecto (o usa otro subdominio) para poder usarlo aquí."
+                )
+            } else {
                 format!(
                     "El dominio ya estaba añadido. El CNAME debe apuntar a {}.pages.dev.",
                     store.project
-                ),
-            )
+                )
+            };
+            ("pending".to_string(), message)
         } else {
             let text = body
                 .get("errors")
@@ -1630,11 +1747,75 @@ pub async fn set_domain(
             }
         }
     }
+    // «Añadido» no es «funcionando»: solo vale el dominio que figura en el
+    // proyecto y ya está activo. Un dominio pendiente deja el sitio en
+    // `pages.dev`, que siempre responde, en vez de abrir una dirección muerta.
+    let attached = attached_domains(&client, store).await.ok();
+    let state = attached
+        .as_ref()
+        .and_then(|list| {
+            list.iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(&domain))
+                .map(|(_, state)| state.clone())
+        })
+        .unwrap_or_default();
+    if state.is_empty() {
+        message = format!(
+            "{domain} no queda en el proyecto: {message} Mientras tanto el sitio sigue en https://{}.pages.dev.",
+            store.project
+        );
+    } else if state != "active" {
+        message = format!(
+            "Dominio añadido ({state}). Mientras Cloudflare no lo active, el sitio responde en https://{}.pages.dev.",
+            store.project
+        );
+    }
     store.domain = domain;
-    store.domain_ok = true;
+    store.domain_ok = state == "active";
     save(root, store)?;
     Ok(DomainReport {
-        status,
+        status: if state.is_empty() { status } else { state },
+        message,
+        site_url: site_url(store),
+    })
+}
+
+/// Re-reads the custom domain from Cloudflare, so a domain that is approved
+/// later becomes the site address without publishing again.
+pub async fn check_domain(root: &Path, store: &mut Store) -> Result<DomainReport, String> {
+    let domain = store.domain.trim().to_string();
+    if domain.is_empty() {
+        return Err("Conecta un dominio personalizado primero".into());
+    }
+    if store.api_token.trim().is_empty() {
+        return Err("Falta el API Token de Cloudflare en Ajustes".into());
+    }
+    let client = client()?;
+    ensure_project(&client, store).await?;
+    let list = attached_domains(&client, store).await?;
+    let state = list
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(&domain))
+        .map(|(_, state)| state.clone())
+        .unwrap_or_default();
+    let message = if state.is_empty() {
+        format!(
+            "{domain} no figura en este proyecto: puede estar asociado a otro proyecto de Pages (bórralo allí) o faltar añadirlo. El sitio sigue en https://{}.pages.dev.",
+            store.project
+        )
+    } else if state == "active" {
+        format!("Dominio activo: el sitio ya usa https://{domain}.")
+    } else {
+        format!(
+            "Cloudflare aún no activa {domain} ({state}). El CNAME debe apuntar a {}.pages.dev; el certificado puede tardar unos minutos.",
+            store.project
+        )
+    };
+    store.domain_ok = state == "active";
+    store.last_url = site_url(store);
+    save(root, store)?;
+    Ok(DomainReport {
+        status: state,
         message,
         site_url: site_url(store),
     })

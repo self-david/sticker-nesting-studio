@@ -95,6 +95,11 @@ export function publishDomain(domain: string, zoneId: string): Promise<DomainRep
   return invoke<DomainReport>("publish_domain", { domain, zoneId });
 }
 
+/** Re-reads the saved domain: once Cloudflare activates it, the site uses it. */
+export function publishDomainCheck(): Promise<DomainReport> {
+  return invoke<DomainReport>("publish_domain_check");
+}
+
 /** Turns a group link from the site into stickers and quantities. */
 export function publishOrderLink(text: string): Promise<OrderDraft> {
   return invoke<OrderDraft>("publish_order_link", { text });

@@ -105,6 +105,15 @@ export const es = {
   "publish.phaseLinkOk": "Enlace leído",
   "publish.phaseLinkWait": "Ningún enlace leído",
   "publish.phaseError": "Error · mira abajo",
+  "publish.stateDeploying": "Publicando…",
+  "publish.stateLive": "Publicado",
+  "publish.stateDraft": "Sin publicar",
+  "publish.domainLive": "{{domain}} activo",
+  "publish.domainPending": "{{domain}} pendiente",
+  "publish.domainCheck": "Comprobar dominio",
+  "publish.domainChecking": "Comprobando…",
+  "publish.domainPendingHint":
+    "El sitio sigue en pages.dev hasta que Cloudflare active el dominio. Puedes comprobarlo cuando quieras, sin volver a publicar.",
   "publish.tokenHelpTitle": "Cómo consigo el token (3 clics)",
   "publish.tokenHelp1":
     "En «Crear el token», pulsa «Create Custom Token» y ponle un nombre cualquiera.",
@@ -594,6 +603,15 @@ const en: Record<MessageKey, string> = {
   "publish.phaseLinkOk": "Link read",
   "publish.phaseLinkWait": "No link read",
   "publish.phaseError": "Error · see below",
+  "publish.stateDeploying": "Publishing…",
+  "publish.stateLive": "Published",
+  "publish.stateDraft": "Not published",
+  "publish.domainLive": "{{domain}} active",
+  "publish.domainPending": "{{domain}} pending",
+  "publish.domainCheck": "Check domain",
+  "publish.domainChecking": "Checking…",
+  "publish.domainPendingHint":
+    "The site stays on pages.dev until Cloudflare activates the domain. You can check it whenever you like, without publishing again.",
   "publish.tokenHelpTitle": "How do I get the token (3 clicks)",
   "publish.tokenHelp1":
     "In «Create the token», press «Create Custom Token» and give it any name.",

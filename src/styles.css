@@ -2818,6 +2818,51 @@ button.grid-group:hover .grid-group-label {
   white-space: nowrap;
 }
 
+.publish-step-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* Is the site published or not, said in one glance. */
+.publish-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 1px 8px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.7;
+  white-space: nowrap;
+}
+
+.publish-pill::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.publish-pill.ok {
+  color: #48b276;
+  border-color: rgba(72, 178, 118, 0.32);
+  background: rgba(72, 178, 118, 0.12);
+}
+
+.publish-pill.wait {
+  color: var(--muted);
+  background: rgba(148, 163, 184, 0.1);
+}
+
+.publish-pill.busy {
+  color: #d69e2e;
+  border-color: rgba(214, 158, 46, 0.32);
+  background: rgba(214, 158, 46, 0.12);
+}
+
 .publish-url {
   font-size: 12px;
   color: var(--text-2);
