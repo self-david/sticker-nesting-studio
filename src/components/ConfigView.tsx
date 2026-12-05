@@ -309,7 +309,7 @@ function PublishCard({
   const [domain, setDomain] = useState("");
   const [token, setToken] = useState("");
   const [busy, setBusy] = useState<
-    "save" | "deploy" | "domain" | "domainAdd" | "domainUse" | "check" | "preview" | null
+    "save" | "deploy" | "domainAdd" | "domainUse" | "check" | "preview" | null
   >(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -319,9 +319,6 @@ function PublishCard({
   const [cloudflareBusy, setCloudflareBusy] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [zones, setZones] = useState<PublishZone[]>([]);
-  const [zoneChoice, setZoneChoice] = useState("");
-  const [subdomain, setSubdomain] = useState("stickers");
-  const [zoneError, setZoneError] = useState<string | null>(null);
   const [domains, setDomains] = useState<PublishDomain[]>([]);
   const [newDomain, setNewDomain] = useState("");
   const [failed, setFailed] = useState<"account" | "domain" | "publish" | "link" | null>(null);
@@ -367,9 +364,9 @@ function PublishCard({
           applyStatus(next);
           setFailed(null);
           setNote(next.accountId ? t("publish.connected") : t("publish.connectedNoAccount"));
-          // A new token may finally see the domains: reload the list here, since
-          // the account id does not change and the effect would not run again.
-          void loadZones(next.domain);
+          // A new token may finally see the zones: reload them here, since the
+          // account id does not change and the effect would not run again.
+          void loadZones();
         } catch (err) {
           setFailed("account");
           setError(String(err));
@@ -468,24 +465,14 @@ function PublishCard({
     }
   };
 
-  // The domains the token can see; an old token without `Zone:Read` says so
-  // here and offers to create a new one.
-  const loadZones = async (currentDomain: string) => {
+  // The zones are only used to find the matching one when a domain is added, so
+  // Cloudflare can also create its CNAME. Without them the domain is still
+  // attached and the DNS record is left to the user.
+  const loadZones = async () => {
     try {
-      const list = await publishZones();
-      setZones(list);
-      setZoneError(null);
-      const current = currentDomain;
-      const match = list.find(
-        (zone) => current === zone.name || current.endsWith(`.${zone.name}`),
-      );
-      if (match && current) {
-        setZoneChoice(match.id);
-        setSubdomain(current === match.name ? "" : current.slice(0, -(match.name.length + 1)));
-      }
-    } catch (err) {
+      setZones(await publishZones());
+    } catch {
       setZones([]);
-      setZoneError(String(err));
     }
   };
 
@@ -500,35 +487,9 @@ function PublishCard({
 
   useEffect(() => {
     if (!isTauri || !status?.hasToken) return;
-    void loadZones(status?.domain ?? "");
+    void loadZones();
     void loadDomains();
   }, [status?.hasToken, status?.accountId, status?.project]);
-
-  const applyDomain = async () => {
-    const zone = zones.find((item) => item.id === zoneChoice);
-    const target = zone
-      ? subdomain.trim()
-        ? `${subdomain.trim().toLowerCase()}.${zone.name}`
-        : zone.name
-      : domain.trim().toLowerCase();
-    if (!target) return;
-    setBusy("domain");
-    setNote(null);
-    try {
-      const saved = await publishSave({ accountId, project, title, domain: target, apiToken: "" });
-      applyStatus(saved);
-      const result = await publishDomain(target, zone?.id ?? "");
-      applyStatus(await publishStatus());
-      void loadDomains();
-      setFailed(null);
-      setNote(result.message);
-    } catch (err) {
-      setFailed("domain");
-      setError(String(err));
-    } finally {
-      setBusy(null);
-    }
-  };
 
   // A domain is often approved minutes after it was connected, so this asks
   // Cloudflare again: the site switches to it without publishing.
@@ -617,12 +578,6 @@ function PublishCard({
   const host = `${project.trim() || "mi-proyecto"}.pages.dev`;
   const locked = busy !== null;
   const connected = Boolean(status?.hasToken && status.accountId);
-  const pickedZone = zones.find((zone) => zone.id === zoneChoice);
-  const fqdn = pickedZone
-    ? subdomain.trim()
-      ? `${subdomain.trim().toLowerCase()}.${pickedZone.name}`
-      : pickedZone.name
-    : domain.trim().toLowerCase();
 
   // A real link: the system browser, never a webview stuck inside the app.
   const browse = async (url: string) => {
@@ -637,8 +592,7 @@ function PublishCard({
 
   const accountState: PhaseState =
     failed === "account" ? "bad" : status?.hasToken && status.accountId ? "ok" : "warn";
-  const domainState: PhaseState =
-    failed === "domain" || zoneError ? "bad" : status?.domainOk ? "ok" : "warn";
+  const domainState: PhaseState = failed === "domain" ? "bad" : status?.domainOk ? "ok" : "warn";
   const publishState: PhaseState =
     failed === "publish" ? "bad" : status?.lastAt ? "ok" : "warn";
   const linkState: PhaseState = failed === "link" ? "bad" : linkOk ? "ok" : "warn";
@@ -736,44 +690,6 @@ function PublishCard({
             />
             <span className="publish-url">{`https://${host}`}</span>
           </div>
-          {zones.length > 0 && (
-            <div className="publish-actions">
-              <select
-                className="text-input"
-                value={zoneChoice}
-                disabled={locked}
-                onChange={(e) => setZoneChoice(e.target.value)}
-              >
-                <option value="">{t("publish.zoneNone", { host })}</option>
-                {zones.map((zone) => (
-                  <option key={zone.id} value={zone.id}>
-                    {zone.name}
-                  </option>
-                ))}
-              </select>
-              {pickedZone && (
-                <>
-                  <input
-                    className="text-input"
-                    value={subdomain}
-                    placeholder={t("publish.subPlaceholder")}
-                    spellCheck={false}
-                    autoComplete="off"
-                    disabled={locked}
-                    onChange={(e) => setSubdomain(e.target.value)}
-                  />
-                  <button
-                    className="ghost-btn"
-                    onClick={() => void applyDomain()}
-                    disabled={locked || !project.trim()}
-                  >
-                    {busy === "domain" ? t("publish.domainBusy") : t("publish.connectDomain")}
-                  </button>
-                  <span className="publish-url">{`https://${fqdn}`}</span>
-                </>
-              )}
-            </div>
-          )}
           <div className="publish-domain">
             <strong className="small">{t("publish.domainsTitle")}</strong>
             <div className="publish-actions">
@@ -834,14 +750,6 @@ function PublishCard({
               {!status.domainOk && (
                 <span className="publish-tip">{t("publish.domainPendingHint")}</span>
               )}
-            </div>
-          )}
-          {zoneError && (
-            <div className="publish-actions">
-              <span className="publish-tip">{zoneError}</span>
-              <button className="publish-link" onClick={() => void openCloudflare()}>
-                {t("publish.reconnect")}
-              </button>
             </div>
           )}
         </div>

@@ -46,7 +46,6 @@ export const es = {
     "Añade el dominio al proyecto; el CNAME debe apuntar a {{host}}. Si el dominio está en Cloudflare, el registro se resuelve solo.",
   "publish.domainPlaceholder": "stickers.mitienda.com",
   "publish.domainApply": "Configurar dominio",
-  "publish.domainBusy": "Configurando…",
   "publish.step3": "Publica tu web",
   "publish.step3Note":
     "Genera el sitio (home, buscador, stickers, series y grupos) y sube solo lo que cambió desde la última vez.",
@@ -140,12 +139,8 @@ export const es = {
   "publish.urlNote":
     "Sin dominio, tu web vive en {{host}}. Si tienes dominios en Cloudflare, elige uno de la lista y la app lo conecta sola.",
   "publish.address": "Dirección de tu web",
-  "publish.connectDomain": "Conectar dominio",
   "publish.advanced": "Avanzado: cuenta y token",
   "publish.zoneField": "Dominio de tu cuenta Cloudflare",
-  "publish.zoneNone": "— Sin dominio: usar {{host}} —",
-  "publish.subPlaceholder": "Subdominio (vacío = dominio raíz)",
-  "publish.reconnect": "Volver a crear el token",
   "publish.domainOn": "Dominio conectado: {{domain}}",
   "publish.notPublished":
     "Todavía no hay web. Pulsa el botón de arriba; la primera vez tarda un poco más.",
@@ -553,7 +548,6 @@ const en: Record<MessageKey, string> = {
     "Adds the domain to the project; the CNAME must point to {{host}}. If the domain lives in Cloudflare, the record resolves itself.",
   "publish.domainPlaceholder": "stickers.myshop.com",
   "publish.domainApply": "Configure domain",
-  "publish.domainBusy": "Configuring…",
   "publish.step3": "Publish your site",
   "publish.step3Note":
     "Builds the site (home, search, stickers, series and groups) and uploads only what changed since last time.",
@@ -647,12 +641,8 @@ const en: Record<MessageKey, string> = {
   "publish.urlNote":
     "Without a domain your site lives at {{host}}. If you have domains in Cloudflare, pick one from the list and the app connects it for you.",
   "publish.address": "Your site address",
-  "publish.connectDomain": "Connect domain",
   "publish.advanced": "Advanced: account and token",
   "publish.zoneField": "Domain in your Cloudflare account",
-  "publish.zoneNone": "— No domain: use {{host}} —",
-  "publish.subPlaceholder": "Subdomain (empty = root domain)",
-  "publish.reconnect": "Create the token again",
   "publish.domainOn": "Domain connected: {{domain}}",
   "publish.notPublished":
     "There is no site yet. Press the button above; the first time takes a little longer.",

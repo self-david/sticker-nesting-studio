@@ -1,6 +1,6 @@
 [package]
 name = "stickers-print"
-version = "0.8.0"
+version = "0.8.1"
 description = "Sticker Nesting Studio"
 authors = ["you"]
 edition = "2021"
